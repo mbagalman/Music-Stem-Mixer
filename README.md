@@ -71,7 +71,7 @@ python -m unittest discover -s tests -v
 ## Notes
 
 - The local `stems/` WAV files are intended for manual testing and are ignored by Git.
-- Some processing paths use optional packages such as `pyloudnorm`, `scipy`, and `numba`. The script degrades gracefully when those are unavailable.
+- All packages in `requirements.txt` are strictly required. The script will refuse to run if `numba`, `scipy`, `pyloudnorm`, or other dependencies are missing.
 
 ## License
 

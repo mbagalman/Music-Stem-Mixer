@@ -2,7 +2,7 @@
 sample_rate: 48000
 
 stem_detection:
-  vocals: [vox, vocal, lead, singer]
+  vocals: [vox, vocal, singer]
   drums: [drum, drums, kit, percussion]
   bass: [bass, sub]
   guitar: [gtr, guitar]

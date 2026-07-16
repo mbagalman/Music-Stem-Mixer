@@ -290,8 +290,8 @@ master:
 The script holds every input stem and the rendered mix in RAM as 32-bit float stereo. Rule of thumb at 48 kHz: **~22 MB per minute per stereo stem**. A 4-minute song with 6 stems is roughly **530 MB of input audio**, plus another ~90 MB for the rendered mix and intermediate buffers. If you're mixing long sessions or many stems on a low-RAM laptop, render shorter sections at a time.
 
 * `--chunk_samples` controls the block size used **inside** each Pedalboard effect call. It does **not** shrink the in-memory stems — the full audio is loaded regardless. The default (`262144`) is fine for most cases; lowering it (e.g. `131072`, `65536`) can reduce peak memory *inside* a single effect chain but won't change overall RAM usage materially.
-* Multiband uses zero-phase filters (`sosfiltfilt`), which process the entire mix at once. Disable it for very long tracks if performance matters.
-* The peak limiter and envelope follower use Numba JIT acceleration when the `numba` package is installed (it's listed in `requirements.txt`). Without it both fall back to pure-Python loops, which are significantly slower on long mixes.
+* Multiband and mono-below use zero-phase crossovers (`sosfiltfilt`), which achieve perfect magnitude/phase reconstruction but are non-causal. Be aware they may introduce slight pre-ringing on sharp transients. Disable them for very long tracks if performance matters.
+* The peak limiter and envelope follower rely on Numba JIT acceleration to process long mixes efficiently. The `numba` package is strictly required.
 
 ---
 
@@ -300,11 +300,8 @@ The script holds every input stem and the rendered mix in RAM as 32-bit float st
 **“No stems found.”**
 Check your path and extensions: only `.wav`, `.aif`, `.aiff`, `.flac` are scanned.
 
-**“pyloudnorm not installed; skipping LUFS normalization.”**
-Install it: `pip install pyloudnorm` (or just ignore—mix will still render).
-
-**“Multiband requested but SciPy not installed; skipping.”**
-Install it: `pip install scipy`, or set `multiband.enabled: false`.
+**“Script crashes complaining about missing packages”**
+Ensure you have activated your virtual environment and run `pip install -r requirements.txt`. The script strictly enforces its dependencies (`scipy`, `numba`, `pyloudnorm`, etc.) and will not run without them.
 
 **Output sounds distorted / too loud**
 
@@ -332,7 +329,7 @@ Yes. Use different config files (e.g., `config_pop.yaml`, `config_edm.yaml`) and
 No, it only reads your stems and writes new outputs.
 
 **What loudness should I target?**
-For general streaming, `-14 LUFS` is a safe, musical default. For louder genres, you can push to `-12`, but beware of pumping/harshness.
+For general streaming, `-14 LUFS` is a safe, musical default. For louder genres, you can push to `-12`, but beware of pumping/harshness. *(Note: LUFS matching is applied right before the final peak limiter. Heavy limiting may pull the final output LUFS away from your exact target.)*
 
 ---
 

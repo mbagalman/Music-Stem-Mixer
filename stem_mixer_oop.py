@@ -24,6 +24,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, TypedDict
 
 try:
     import numpy as np
+
     HAVE_NUMPY = True
 except Exception:  # pragma: no cover - runtime dependency guard
     np = None  # type: ignore[assignment]
@@ -31,6 +32,7 @@ except Exception:  # pragma: no cover - runtime dependency guard
 
 try:
     import soundfile as sf
+
     HAVE_SOUNDFILE = True
 except Exception:  # pragma: no cover - runtime dependency guard
     sf = None  # type: ignore[assignment]
@@ -45,6 +47,7 @@ try:
         Pedalboard,
         load_plugin,
     )
+
     HAVE_PEDALBOARD = True
 except Exception:  # pragma: no cover - runtime dependency guard
     Compressor = HighpassFilter = HighShelfFilter = PeakFilter = Pedalboard = load_plugin = None  # type: ignore[assignment]
@@ -52,6 +55,7 @@ except Exception:  # pragma: no cover - runtime dependency guard
 
 try:
     import pyloudnorm as pyln
+
     HAVE_LOUDNORM = True
 except Exception:
     pyln = None  # type: ignore[assignment]
@@ -59,6 +63,7 @@ except Exception:
 
 try:
     import scipy.signal as signal
+
     HAVE_SCIPY = True
 except Exception:
     signal = None  # type: ignore[assignment]
@@ -66,6 +71,7 @@ except Exception:
 
 try:
     from numba import njit
+
     HAVE_NUMBA = True
 except Exception:
     njit = None  # type: ignore[assignment]
@@ -73,6 +79,7 @@ except Exception:
 
 try:
     import yaml
+
     HAVE_YAML = True
 except Exception:
     yaml = None  # type: ignore[assignment]
@@ -222,8 +229,16 @@ def require_runtime_dependencies() -> None:
         missing.append("pedalboard")
     if not HAVE_YAML:
         missing.append("pyyaml")
+    if not HAVE_SCIPY:
+        missing.append("scipy")
+    if not HAVE_NUMBA:
+        missing.append("numba")
+    if not HAVE_LOUDNORM:
+        missing.append("pyloudnorm")
     if missing:
-        raise SystemExit(f"Missing required dependencies: {', '.join(missing)}. Run: pip install -r requirements.txt")
+        raise SystemExit(
+            f"Missing required dependencies: {', '.join(missing)}. Run: pip install -r requirements.txt"
+        )
 
 
 def db_to_amp(db: float) -> float:
@@ -248,7 +263,9 @@ def stereoify(y: np.ndarray) -> np.ndarray:
         return np.vstack([y[0], y[0]])
     if y.shape[1] == 1:
         return np.vstack([y[:, 0], y[:, 0]])
-    raise ValueError(f"Unsupported channel layout {y.shape}; expected mono or stereo input")
+    raise ValueError(
+        f"Unsupported channel layout {y.shape}; expected mono or stereo input"
+    )
 
 
 def apply_gain_db(y: np.ndarray, gain_db: float) -> np.ndarray:
@@ -273,7 +290,9 @@ def safe_peak_normalize(y: np.ndarray, peak_dbfs: float = -1.0) -> np.ndarray:
     return y * (target_amp / peak) if peak > target_amp else y
 
 
-def apply_stereo_width(y: np.ndarray, width: float, normalize_peaks: bool = True) -> np.ndarray:
+def apply_stereo_width(
+    y: np.ndarray, width: float, normalize_peaks: bool = True
+) -> np.ndarray:
     if y.shape[0] != 2 or abs(width - 1.0) < 1e-6:
         return y
     left, right = y[0], y[1]
@@ -347,18 +366,14 @@ def envelope_follower(
     release_ms: float,
     normalize: bool = True,
 ) -> np.ndarray:
+    if x.size == 0:
+        return np.empty_like(x, dtype=np.float32)
     x = np.abs(x).astype(np.float32, copy=False)
     a_attack = math.exp(-1.0 / (sr * (attack_ms / 1000.0)))
     a_release = math.exp(-1.0 / (sr * (release_ms / 1000.0)))
-    if HAVE_NUMBA:
-        env = _env_loop(x, a_attack, a_release)
-    else:
-        env = np.empty_like(x, dtype=np.float32)
-        prev = 0.0
-        for i in range(len(x)):
-            coeff = a_attack if x[i] > prev else a_release
-            prev = (1 - coeff) * x[i] + coeff * prev
-            env[i] = prev
+    if not HAVE_NUMBA:
+        raise RuntimeError("Numba is required for envelope_follower performance")
+    env = _env_loop(x, a_attack, a_release)
     if normalize:
         p99 = float(np.percentile(env, 99)) + 1e-9
         env = np.clip(env / p99, 0.0, 1.0)
@@ -366,8 +381,11 @@ def envelope_follower(
 
 
 if HAVE_NUMBA:
+
     @njit(cache=True)
-    def _env_loop(x: np.ndarray, a_attack: float, a_release: float) -> np.ndarray:  # pragma: no cover - numba path
+    def _env_loop(
+        x: np.ndarray, a_attack: float, a_release: float
+    ) -> np.ndarray:  # pragma: no cover - numba path
         n = len(x)
         env = np.zeros(n, dtype=np.float32)
         prev = 0.0
@@ -378,30 +396,30 @@ if HAVE_NUMBA:
         return env
 
 
-def lr4_sos(cut_hz: float, sr: int, btype: str) -> Optional[np.ndarray]:
+def lr4_sos(cut_hz: float, sr: int, btype: str) -> np.ndarray:
     if not HAVE_SCIPY:
-        return None
+        raise RuntimeError("scipy is required for crossovers")
     sos2 = signal.butter(2, cut_hz, btype=btype, fs=sr, output="sos")
     return np.vstack([sos2, sos2])
 
 
 def lr4_lowpass(x: np.ndarray, cut_hz: float, sr: int) -> np.ndarray:
     sos = lr4_sos(cut_hz, sr, "lowpass")
-    return signal.sosfiltfilt(sos, x) if sos is not None else x
+    return signal.sosfiltfilt(sos, x)
 
 
 def lr4_highpass(x: np.ndarray, cut_hz: float, sr: int) -> np.ndarray:
     sos = lr4_sos(cut_hz, sr, "highpass")
-    return signal.sosfiltfilt(sos, x) if sos is not None else x
+    return signal.sosfiltfilt(sos, x)
 
 
-def split_low_high(y: np.ndarray, cut_hz: float, sr: int) -> Tuple[np.ndarray, np.ndarray]:
-    if HAVE_SCIPY:
-        low = np.vstack([lr4_lowpass(y[0], cut_hz, sr), lr4_lowpass(y[1], cut_hz, sr)])
-        high = y - low
-        return low, high
-    low = np.vstack([np.copy(y[0]), np.copy(y[1])])
-    high = np.zeros_like(y)
+def split_low_high(
+    y: np.ndarray, cut_hz: float, sr: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    if not HAVE_SCIPY:
+        raise RuntimeError("scipy is required for split_low_high")
+    low = np.vstack([lr4_lowpass(y[0], cut_hz, sr), lr4_lowpass(y[1], cut_hz, sr)])
+    high = y - low
     return low, high
 
 
@@ -434,7 +452,9 @@ def apply_builtin_deesser(y: np.ndarray, sr: int, cfg: DeesserCfg) -> np.ndarray
     return low + high * gain[np.newaxis, :]
 
 
-def _limiter_compute_gains(peaks: np.ndarray, ceiling_amp: float, release_coeff: float) -> np.ndarray:
+def _limiter_compute_gains(
+    peaks: np.ndarray, ceiling_amp: float, release_coeff: float
+) -> np.ndarray:
     n = peaks.shape[0]
     gains = np.empty(n, dtype=np.float32)
     current_gain = 1.0
@@ -459,7 +479,9 @@ if HAVE_NUMBA:
     _limiter_compute_gains = njit(cache=True)(_limiter_compute_gains)  # type: ignore[assignment]
 
 
-def apply_peak_limiter(y: np.ndarray, sr: int, ceiling_dbfs: float, release_ms: float) -> np.ndarray:
+def apply_peak_limiter(
+    y: np.ndarray, sr: int, ceiling_dbfs: float, release_ms: float
+) -> np.ndarray:
     ceiling_amp = db_to_amp(ceiling_dbfs)
     release_coeff = math.exp(-1.0 / (sr * (release_ms / 1000.0)))
     peaks = np.max(np.abs(y), axis=0).astype(np.float32, copy=False)
@@ -482,7 +504,9 @@ def compute_spectral_tilt(y: np.ndarray, sr: int) -> float:
     return float(slope)
 
 
-def apply_spectral_tilt(y: np.ndarray, sr: int, tilt_db_per_octave: float) -> np.ndarray:
+def apply_spectral_tilt(
+    y: np.ndarray, sr: int, tilt_db_per_octave: float
+) -> np.ndarray:
     if abs(tilt_db_per_octave) < 1e-6:
         return y
     out = np.empty_like(y)
@@ -497,7 +521,9 @@ def apply_spectral_tilt(y: np.ndarray, sr: int, tilt_db_per_octave: float) -> np
     return safe_peak_normalize(out, calc_peak_dbfs(y))
 
 
-def run_board(audio: np.ndarray, board: Iterable[Any], sr: int, chunk_samples: int) -> np.ndarray:
+def run_board(
+    audio: np.ndarray, board: Iterable[Any], sr: int, chunk_samples: int
+) -> np.ndarray:
     board_list = list(board)
     if not board_list:
         return audio
@@ -546,7 +572,9 @@ def normalize_config(cfg: Dict[str, Any]) -> FullConfig:
     else:
         master["limiter"] = {**DEFAULT_LIMITER, **master["limiter"]}
     if "limiter_ceil_dbfs" in master:
-        warn_deprecated("master.limiter_ceil_dbfs is deprecated; use master.limiter.ceiling_dbfs")
+        warn_deprecated(
+            "master.limiter_ceil_dbfs is deprecated; use master.limiter.ceiling_dbfs"
+        )
         master["limiter"]["ceiling_dbfs"] = float(master["limiter_ceil_dbfs"])
     master.setdefault("reference_match", {})
     master["reference_match"] = {**DEFAULT_REFERENCE_MATCH, **master["reference_match"]}
@@ -591,25 +619,74 @@ def validate_config(cfg: FullConfig) -> None:
         raise ValueError("master is required")
 
     for role, chain in cfg["chains"].items():
-        _validate_range(float(chain.get("stereo_width", 1.0)), f"chains.{role}.stereo_width", 0.0, 2.0)
-        _validate_range(float(chain.get("parallel_comp_blend", 0.0)), f"chains.{role}.parallel_comp_blend", 0.0, 1.0)
+        _validate_range(
+            float(chain.get("stereo_width", 1.0)),
+            f"chains.{role}.stereo_width",
+            0.0,
+            2.0,
+        )
+        _validate_range(
+            float(chain.get("parallel_comp_blend", 0.0)),
+            f"chains.{role}.parallel_comp_blend",
+            0.0,
+            1.0,
+        )
+        if "eq_peaks" in chain:
+            for i, peak in enumerate(chain["eq_peaks"]):
+                prefix = f"chains.{role}.eq_peaks[{i}]"
+                if not isinstance(peak, dict):
+                    raise ValueError(f"{prefix} must be a dictionary")
+                if "freq" not in peak:
+                    raise ValueError(f"{prefix} missing 'freq'")
+                _validate_positive(float(peak["freq"]), f"{prefix}.freq")
+                if "gain_db" not in peak:
+                    raise ValueError(f"{prefix} missing 'gain_db'")
+                float(peak["gain_db"])
+                _validate_positive(float(peak.get("q", 1.0)), f"{prefix}.q")
         if "compressor" in chain:
             comp = chain["compressor"]
-            _validate_ratio(float(comp.get("ratio", 1.0)), f"chains.{role}.compressor.ratio")
-            _validate_positive(float(comp.get("attack_ms", 1.0)), f"chains.{role}.compressor.attack_ms")
-            _validate_positive(float(comp.get("release_ms", 1.0)), f"chains.{role}.compressor.release_ms")
+            _validate_ratio(
+                float(comp.get("ratio", 1.0)), f"chains.{role}.compressor.ratio"
+            )
+            _validate_positive(
+                float(comp.get("attack_ms", 1.0)), f"chains.{role}.compressor.attack_ms"
+            )
+            _validate_positive(
+                float(comp.get("release_ms", 1.0)),
+                f"chains.{role}.compressor.release_ms",
+            )
         if "deesser" in chain:
             deesser = chain["deesser"]
             if deesser.get("mode", "off") not in {"off", "builtin", "external"}:
-                raise ValueError(f"chains.{role}.deesser.mode must be off|builtin|external")
-            _validate_range(float(deesser.get("amount", DEFAULT_DEESSER["amount"])), f"chains.{role}.deesser.amount", 0.0, 1.0)
-            _validate_positive(float(deesser.get("frequency_hz", DEFAULT_DEESSER["frequency_hz"])), f"chains.{role}.deesser.frequency_hz")
-            _validate_ratio(float(deesser.get("ratio", DEFAULT_DEESSER["ratio"])), f"chains.{role}.deesser.ratio")
+                raise ValueError(
+                    f"chains.{role}.deesser.mode must be off|builtin|external"
+                )
+            _validate_range(
+                float(deesser.get("amount", DEFAULT_DEESSER["amount"])),
+                f"chains.{role}.deesser.amount",
+                0.0,
+                1.0,
+            )
+            _validate_positive(
+                float(deesser.get("frequency_hz", DEFAULT_DEESSER["frequency_hz"])),
+                f"chains.{role}.deesser.frequency_hz",
+            )
+            _validate_ratio(
+                float(deesser.get("ratio", DEFAULT_DEESSER["ratio"])),
+                f"chains.{role}.deesser.ratio",
+            )
 
     for role, bus in cfg.get("buses", {}).items():
         _validate_range(float(bus.get("pan", 0.0)), f"buses.{role}.pan", -1.0, 1.0)
-        _validate_range(float(bus.get("stereo_width", 1.0)), f"buses.{role}.stereo_width", 0.0, 2.0)
-        _validate_range(float(bus.get("target_rms_dbfs", -20.0)), f"buses.{role}.target_rms_dbfs", -60.0, 0.0)
+        _validate_range(
+            float(bus.get("stereo_width", 1.0)), f"buses.{role}.stereo_width", 0.0, 2.0
+        )
+        _validate_range(
+            float(bus.get("target_rms_dbfs", -20.0)),
+            f"buses.{role}.target_rms_dbfs",
+            -60.0,
+            0.0,
+        )
         mono_below_hz = float(bus.get("mono_below_hz", 0.0))
         if mono_below_hz:
             _validate_positive(mono_below_hz, f"buses.{role}.mono_below_hz")
@@ -622,29 +699,50 @@ def validate_config(cfg: FullConfig) -> None:
         if sc.get("mode", "broadband") not in {"broadband", "low_band"}:
             raise ValueError("sidechain.mode must be broadband|low_band")
         if sc.get("mode", "broadband") == "low_band":
-            _validate_positive(float(sc.get("low_band_hz", 150.0)), "sidechain.low_band_hz")
+            _validate_positive(
+                float(sc.get("low_band_hz", 150.0)), "sidechain.low_band_hz"
+            )
         if not sc.get("targets"):
-            raise ValueError("sidechain.targets must contain at least one role when enabled")
+            raise ValueError(
+                "sidechain.targets must contain at least one role when enabled"
+            )
 
     alignment = cfg.get("alignment", DEFAULT_ALIGNMENT)
-    _validate_positive(float(alignment.get("min_offset_ms", DEFAULT_ALIGNMENT["min_offset_ms"])), "alignment.min_offset_ms")
+    _validate_positive(
+        float(alignment.get("min_offset_ms", DEFAULT_ALIGNMENT["min_offset_ms"])),
+        "alignment.min_offset_ms",
+    )
 
     master = cfg["master"]
     limiter = master.get("limiter", DEFAULT_LIMITER)
-    _validate_range(float(limiter.get("ceiling_dbfs", DEFAULT_LIMITER["ceiling_dbfs"])), "master.limiter.ceiling_dbfs", -20.0, 0.0)
-    _validate_positive(float(limiter.get("release_ms", DEFAULT_LIMITER["release_ms"])), "master.limiter.release_ms")
+    _validate_range(
+        float(limiter.get("ceiling_dbfs", DEFAULT_LIMITER["ceiling_dbfs"])),
+        "master.limiter.ceiling_dbfs",
+        -20.0,
+        0.0,
+    )
+    _validate_positive(
+        float(limiter.get("release_ms", DEFAULT_LIMITER["release_ms"])),
+        "master.limiter.release_ms",
+    )
     if "compressor" in master:
         comp = master["compressor"]
         _validate_ratio(float(comp.get("ratio", 1.0)), "master.compressor.ratio")
-        _validate_positive(float(comp.get("attack_ms", 1.0)), "master.compressor.attack_ms")
-        _validate_positive(float(comp.get("release_ms", 1.0)), "master.compressor.release_ms")
+        _validate_positive(
+            float(comp.get("attack_ms", 1.0)), "master.compressor.attack_ms"
+        )
+        _validate_positive(
+            float(comp.get("release_ms", 1.0)), "master.compressor.release_ms"
+        )
 
     mb = master.get("multiband", {})
     if mb.get("enabled"):
         bands = [float(b) for b in mb.get("bands", [])]
         ratios = [float(r) for r in mb.get("ratios", [])]
         if not bands:
-            raise ValueError("master.multiband.bands must not be empty when multiband is enabled")
+            raise ValueError(
+                "master.multiband.bands must not be empty when multiband is enabled"
+            )
         if bands != sorted(bands):
             raise ValueError("master.multiband.bands must be strictly ascending")
         if any(b <= 0 for b in bands):
@@ -653,15 +751,28 @@ def validate_config(cfg: FullConfig) -> None:
             raise ValueError("master.multiband.ratios must have length len(bands)+1")
         if any(r < 1.0 for r in ratios):
             raise ValueError("master.multiband.ratios must be >= 1")
-        _validate_positive(float(mb.get("attack_ms", 10.0)), "master.multiband.attack_ms")
-        _validate_positive(float(mb.get("release_ms", 120.0)), "master.multiband.release_ms")
+        _validate_positive(
+            float(mb.get("attack_ms", 10.0)), "master.multiband.attack_ms"
+        )
+        _validate_positive(
+            float(mb.get("release_ms", 120.0)), "master.multiband.release_ms"
+        )
 
     ref_match = master.get("reference_match", DEFAULT_REFERENCE_MATCH)
     if ref_match.get("tonal_balance_mode", "off") not in {"off", "report", "apply"}:
-        raise ValueError("master.reference_match.tonal_balance_mode must be off|report|apply")
-    _validate_range(float(ref_match.get("amount", 0.5)), "master.reference_match.amount", 0.0, 1.0)
+        raise ValueError(
+            "master.reference_match.tonal_balance_mode must be off|report|apply"
+        )
+    _validate_range(
+        float(ref_match.get("amount", 0.5)), "master.reference_match.amount", 0.0, 1.0
+    )
     _validate_positive(
-        float(ref_match.get("max_tilt_db_per_octave", DEFAULT_REFERENCE_MATCH["max_tilt_db_per_octave"])),
+        float(
+            ref_match.get(
+                "max_tilt_db_per_octave",
+                DEFAULT_REFERENCE_MATCH["max_tilt_db_per_octave"],
+            )
+        ),
         "master.reference_match.max_tilt_db_per_octave",
     )
 
@@ -678,10 +789,19 @@ def load_config(path: Optional[Path]) -> FullConfig:
 
 
 # Splits a file stem into tokens on non-alphanumeric runs, CamelCase boundaries, and letter↔digit boundaries.
-_TOKEN_SPLIT = re.compile(r"[^a-zA-Z0-9]+|(?<=[a-z])(?=[A-Z])|(?<=[a-zA-Z])(?=\d)|(?<=\d)(?=[a-zA-Z])")
+_TOKEN_SPLIT = re.compile(
+    r"[^a-zA-Z0-9]+|(?<=[a-z])(?=[A-Z])|(?<=[a-zA-Z])(?=\d)|(?<=\d)(?=[a-zA-Z])"
+)
 
 
 class Stem:
+    """
+    Represents an individual audio file (stem) in the mix.
+
+    Handles loading the audio, detecting its role from the filename, analyzing its 
+    input statistics (peak, RMS, silence), and applying the configured chain of 
+    effects (EQ, compression, de-essing, stereo width).
+    """
     def __init__(self, path: Path, sr: int, cfg: FullConfig):
         self.path = path
         self.sr = sr
@@ -710,7 +830,9 @@ class Stem:
         return "default"
 
     def _analyze_input(self, alignment_cfg: AlignmentCfg) -> None:
-        threshold_dbfs = float(alignment_cfg.get("threshold_dbfs", DEFAULT_ALIGNMENT["threshold_dbfs"]))
+        threshold_dbfs = float(
+            alignment_cfg.get("threshold_dbfs", DEFAULT_ALIGNMENT["threshold_dbfs"])
+        )
         leading = leading_silence_samples(self.audio, threshold_dbfs)
         peak = float(np.max(np.abs(self.audio)))
         rms_dbfs = calc_rms_dbfs(self.audio)
@@ -727,9 +849,13 @@ class Stem:
         if self.input_stats["silent"]:
             self.diagnostics.append(f"{self.path.name}: input is nearly silent")
         if rms_dbfs > -8.0:
-            self.diagnostics.append(f"{self.path.name}: unusually hot input ({rms_dbfs:.1f} dBFS RMS)")
+            self.diagnostics.append(
+                f"{self.path.name}: unusually hot input ({rms_dbfs:.1f} dBFS RMS)"
+            )
         if rms_dbfs < -36.0:
-            self.diagnostics.append(f"{self.path.name}: unusually quiet input ({rms_dbfs:.1f} dBFS RMS)")
+            self.diagnostics.append(
+                f"{self.path.name}: unusually quiet input ({rms_dbfs:.1f} dBFS RMS)"
+            )
 
     def trim_leading_samples(self, samples: int) -> None:
         if samples <= 0:
@@ -737,7 +863,9 @@ class Stem:
         trim = min(samples, self.audio.shape[1])
         self.audio = self.audio[:, trim:]
         self.alignment_trimmed_samples += trim
-        self.stats["alignment_trimmed_ms"] = (self.alignment_trimmed_samples / self.sr) * 1000.0
+        self.stats["alignment_trimmed_ms"] = (
+            self.alignment_trimmed_samples / self.sr
+        ) * 1000.0
 
     def _resolve_deesser(self) -> Tuple[str, Optional[Any], Optional[str]]:
         deesser_cfg = dict(DEFAULT_DEESSER)
@@ -758,8 +886,12 @@ class Stem:
                 if plugin is not None:
                     return "external", plugin, plug_path
             except Exception as exc:
-                self.diagnostics.append(f"{self.path.name}: external de-esser failed to load ({plug_path}): {exc}")
-            self.diagnostics.append(f"{self.path.name}: external de-esser unavailable; falling back to builtin")
+                self.diagnostics.append(
+                    f"{self.path.name}: external de-esser failed to load ({plug_path}): {exc}"
+                )
+            self.diagnostics.append(
+                f"{self.path.name}: external de-esser unavailable; falling back to builtin"
+            )
             return "builtin", None, None
         return "builtin", None, None
 
@@ -780,7 +912,9 @@ class Stem:
         deesser_mode, external_plugin, external_path = self._resolve_deesser()
         self.stats["deesser_mode"] = deesser_mode
         if deesser_mode == "external" and external_plugin is not None:
-            self.audio = run_board(self.audio, [external_plugin], self.sr, chunk_samples)
+            self.audio = run_board(
+                self.audio, [external_plugin], self.sr, chunk_samples
+            )
             self.stats["deesser_plugin"] = external_path
         elif deesser_mode == "builtin":
             self.audio = apply_builtin_deesser(self.audio, self.sr, deesser_cfg)
@@ -800,7 +934,9 @@ class Stem:
 
         blend = float(self.cfg.get("parallel_comp_blend", 0.0))
         if blend > 0.0:
-            parallel_comp = Compressor(threshold_db=-30.0, ratio=10.0, attack_ms=0.5, release_ms=50.0)
+            parallel_comp = Compressor(
+                threshold_db=-30.0, ratio=10.0, attack_ms=0.5, release_ms=50.0
+            )
             crushed = run_board(self.audio, [parallel_comp], self.sr, chunk_samples)
             self.audio = self.audio * (1.0 - blend) + crushed * blend
 
@@ -816,12 +952,23 @@ class Stem:
 
 
 class Bus:
+    """
+    Represents a submix group (e.g., 'vocals', 'drums') consisting of multiple Stems.
+
+    Sums the audio from its constituent stems and applies bus-level processing, 
+    such as mono-summing low frequencies, stereo width adjustments, panning, 
+    and target RMS normalization to maintain consistent stack gain.
+    """
     def __init__(self, role: str, stems: List[Stem], cfg: BusCfg, sr: int):
         self.role = role
         self.stems = stems
         self.cfg = {**DEFAULT_BUS, **cfg}
         self.sr = sr
-        self.audio: np.ndarray = np.sum([stem.audio for stem in stems], axis=0) if stems else np.zeros((2, 0), dtype=np.float32)
+        self.audio: np.ndarray = (
+            np.sum([stem.audio for stem in stems], axis=0)
+            if stems
+            else np.zeros((2, 0), dtype=np.float32)
+        )
         self.stats: Dict[str, Any] = {}
 
     def process(self) -> None:
@@ -830,18 +977,39 @@ class Bus:
         mono_below_hz = float(self.cfg.get("mono_below_hz", 0.0))
         if mono_below_hz > 0.0:
             self.audio = apply_mono_below(self.audio, mono_below_hz, self.sr)
-        self.audio = apply_stereo_width(self.audio, float(self.cfg.get("stereo_width", 1.0)))
+        self.audio = apply_stereo_width(
+            self.audio, float(self.cfg.get("stereo_width", 1.0))
+        )
         self.audio = apply_pan(self.audio, float(self.cfg.get("pan", 0.0)))
 
-        target_rms = float(self.cfg.get("target_rms_dbfs", DEFAULT_BUS["target_rms_dbfs"]))
+        target_rms = float(
+            self.cfg.get("target_rms_dbfs", DEFAULT_BUS["target_rms_dbfs"])
+        )
         current_rms = calc_rms_dbfs(self.audio)
-        self.audio = apply_gain_db(self.audio, target_rms - current_rms + float(self.cfg.get("gain_db", 0.0)))
+        if current_rms > -80.0:
+            self.audio = apply_gain_db(
+                self.audio,
+                target_rms - current_rms + float(self.cfg.get("gain_db", 0.0)),
+            )
+        else:
+            self.audio = apply_gain_db(self.audio, float(self.cfg.get("gain_db", 0.0)))
         self.stats["post_rms_dbfs"] = calc_rms_dbfs(self.audio)
         self.stats["post_peak_dbfs"] = calc_peak_dbfs(self.audio)
         self.stats["stem_count"] = len(self.stems)
 
 
 class Mixer:
+    """
+    Orchestrates the entire mixing pipeline.
+
+    Responsibilities include:
+    1. Loading and aligning individual Stems.
+    2. Processing Stems through their individual effect chains.
+    3. Grouping Stems into Buses and applying bus-level normalization.
+    4. Applying inter-bus sidechain ducking (e.g., ducking bass to drums).
+    5. Rendering the final mix by summing all Buses.
+    6. Applying the master chain (EQ, compression, multiband, LUFS targeting, limiting).
+    """
     def __init__(
         self,
         files: List[Path],
@@ -881,21 +1049,37 @@ class Mixer:
         self.report["role_counts"] = role_counts
         for role, count in sorted(role_counts.items()):
             if count > 1:
-                diagnostics.append(f"Role '{role}' has {count} stems; bus normalization will control stack gain")
+                diagnostics.append(
+                    f"Role '{role}' has {count} stems; bus normalization will control stack gain"
+                )
 
-        leading = [float(stem.input_stats["leading_silence_ms"]) for stem in self.stems if not stem.input_stats.get("silent")]
+        leading = [
+            float(stem.input_stats["leading_silence_ms"])
+            for stem in self.stems
+            if not stem.input_stats.get("silent")
+        ]
         if leading:
             spread = max(leading) - min(leading)
             self.report["leading_silence_spread_ms"] = spread
-            if spread >= float(self.cfg.get("alignment", DEFAULT_ALIGNMENT).get("min_offset_ms", DEFAULT_ALIGNMENT["min_offset_ms"])):
-                diagnostics.append(f"Detected leading-silence spread of {spread:.1f} ms across stems")
+            if spread >= float(
+                self.cfg.get("alignment", DEFAULT_ALIGNMENT).get(
+                    "min_offset_ms", DEFAULT_ALIGNMENT["min_offset_ms"]
+                )
+            ):
+                diagnostics.append(
+                    f"Detected leading-silence spread of {spread:.1f} ms across stems"
+                )
 
     def _apply_alignment_if_enabled(self) -> None:
         alignment = self.cfg.get("alignment", DEFAULT_ALIGNMENT)
         if not alignment.get("enabled"):
             return
-        threshold_dbfs = float(alignment.get("threshold_dbfs", DEFAULT_ALIGNMENT["threshold_dbfs"]))
-        min_offset_ms = float(alignment.get("min_offset_ms", DEFAULT_ALIGNMENT["min_offset_ms"]))
+        threshold_dbfs = float(
+            alignment.get("threshold_dbfs", DEFAULT_ALIGNMENT["threshold_dbfs"])
+        )
+        min_offset_ms = float(
+            alignment.get("min_offset_ms", DEFAULT_ALIGNMENT["min_offset_ms"])
+        )
         leading_samples = [
             leading_silence_samples(stem.audio, threshold_dbfs)
             for stem in self.stems
@@ -910,7 +1094,9 @@ class Mixer:
             shift = max(0, leading - anchor)
             if shift >= min_shift_samples:
                 stem.trim_leading_samples(shift)
-                self.report["diagnostics"].append(f"{stem.path.name}: trimmed {shift / self.sr * 1000.0:.1f} ms for alignment")
+                self.report["diagnostics"].append(
+                    f"{stem.path.name}: trimmed {shift / self.sr * 1000.0:.1f} ms for alignment"
+                )
 
     def process_stems(self) -> None:
         for stem in self.stems:
@@ -924,7 +1110,9 @@ class Mixer:
         for stem in self.stems:
             grouped.setdefault(stem.role, []).append(stem)
         for role, stems in grouped.items():
-            bus_cfg = self.cfg.get("buses", {}).get(role, self.cfg.get("buses", {}).get("default", DEFAULT_BUS))
+            bus_cfg = self.cfg.get("buses", {}).get(
+                role, self.cfg.get("buses", {}).get("default", DEFAULT_BUS)
+            )
             bus = Bus(role, stems, bus_cfg, self.sr)
             bus.process()
             self.buses[role] = bus
@@ -942,13 +1130,21 @@ class Mixer:
         low_band_hz = float(sc.get("low_band_hz", 150.0))
         trigger_bus = self.buses.get(trig_role)
         if trigger_bus is None:
-            self.report["diagnostics"].append(f"Sidechain trigger '{trig_role}' not found; skipping")
+            self.report["diagnostics"].append(
+                f"Sidechain trigger '{trig_role}' not found; skipping"
+            )
             return
 
         trigger_audio = trigger_bus.audio
         if mode == "low_band":
             trigger_audio = split_low_high(trigger_audio, low_band_hz, self.sr)[0]
-        env = envelope_follower(np.mean(trigger_audio, axis=0), self.sr, attack_ms, release_ms, normalize=True)
+        env = envelope_follower(
+            np.mean(trigger_audio, axis=0),
+            self.sr,
+            attack_ms,
+            release_ms,
+            normalize=True,
+        )
         gain = np.vstack([1.0 - amount * env, 1.0 - amount * env])
 
         for role in targets:
@@ -961,6 +1157,8 @@ class Mixer:
             else:
                 bus.audio *= gain
             bus.stats["sidechained_from"] = trig_role
+            bus.stats["post_rms_dbfs"] = calc_rms_dbfs(bus.audio)
+            bus.stats["post_peak_dbfs"] = calc_peak_dbfs(bus.audio)
 
     def render_mix(self) -> None:
         if not self.buses:
@@ -979,7 +1177,11 @@ class Mixer:
         board: List[Any] = [HighpassFilter(float(master.get("hpf_hz", 30.0)))]
         high_shelf = master.get("high_shelf")
         if high_shelf and abs(float(high_shelf.get("gain_db", 0.0))) > 1e-6:
-            board.append(HighShelfFilter(float(high_shelf["freq_hz"]), float(high_shelf["gain_db"])))
+            board.append(
+                HighShelfFilter(
+                    float(high_shelf["freq_hz"]), float(high_shelf["gain_db"])
+                )
+            )
         comp = master.get("compressor")
         if comp:
             board.append(
@@ -1005,12 +1207,19 @@ class Mixer:
         if mode == "off":
             return
         reference_audio = self._get_reference_audio()
-        assert reference_audio is not None  # reference is not None, so cache returns audio
+        assert (
+            reference_audio is not None
+        )  # reference is not None, so cache returns audio
         mix_tilt = compute_spectral_tilt(self.mix, self.sr)
         ref_tilt = compute_spectral_tilt(reference_audio, self.sr)
         delta = ref_tilt - mix_tilt
         delta *= float(match_cfg.get("amount", DEFAULT_REFERENCE_MATCH["amount"]))
-        max_tilt = float(match_cfg.get("max_tilt_db_per_octave", DEFAULT_REFERENCE_MATCH["max_tilt_db_per_octave"]))
+        max_tilt = float(
+            match_cfg.get(
+                "max_tilt_db_per_octave",
+                DEFAULT_REFERENCE_MATCH["max_tilt_db_per_octave"],
+            )
+        )
         delta = max(-max_tilt, min(max_tilt, delta))
         self.report["reference_tilt_db_per_octave"] = {
             "mix": mix_tilt,
@@ -1028,8 +1237,7 @@ class Mixer:
         if not multiband.get("enabled"):
             return
         if not HAVE_SCIPY:
-            self.report["diagnostics"].append("Multiband requested but scipy is unavailable; skipping")
-            return
+            raise RuntimeError("scipy is required for multiband processing")
         bands = [float(b) for b in multiband["bands"]]
         ratios = [float(r) for r in multiband["ratios"]]
         threshold_db = float(multiband.get("threshold_db", -20.0))
@@ -1065,23 +1273,33 @@ class Mixer:
         assert self.mix is not None
         master = self.cfg["master"]
         target_lufs = float(master.get("target_lufs", -14.0))
-        if HAVE_LOUDNORM and self.reference is not None:
+        if not HAVE_LOUDNORM:
+            raise RuntimeError("pyloudnorm is required for LUFS normalization")
+        if self.reference is not None:
             reference_audio = self._get_reference_audio()
             assert reference_audio is not None
-            ref_lufs = pyln.Meter(self.sr).integrated_loudness(reference_audio.T.astype(np.float32))
+            ref_lufs = pyln.Meter(self.sr).integrated_loudness(
+                reference_audio.T.astype(np.float32)
+            )
             self.report["reference_lufs"] = ref_lufs
             target_lufs = ref_lufs
 
         pre_lufs = float("nan")
         post_lufs = float("nan")
-        if HAVE_LOUDNORM:
-            meter = pyln.Meter(self.sr)
-            pre_lufs = meter.integrated_loudness(self.mix.T.astype(np.float32))
+        meter = pyln.Meter(self.sr)
+        pre_lufs = meter.integrated_loudness(self.mix.T.astype(np.float32))
+        if math.isfinite(pre_lufs) and math.isfinite(target_lufs):
             self.mix = apply_gain_db(self.mix, target_lufs - pre_lufs)
             post_lufs = meter.integrated_loudness(self.mix.T.astype(np.float32))
         else:
-            self.report["diagnostics"].append("pyloudnorm unavailable; skipping LUFS normalization")
-        self.report["master_lufs"] = {"target": target_lufs, "pre": pre_lufs, "post_prelimit": post_lufs}
+            self.report["diagnostics"].append(
+                "Mix is silent or target LUFS is non-finite; skipping LUFS normalization"
+            )
+        self.report["master_lufs"] = {
+            "target": target_lufs,
+            "pre": pre_lufs,
+            "post_prelimit": post_lufs,
+        }
 
     def _apply_final_limiter(self) -> None:
         assert self.mix is not None
@@ -1095,9 +1313,12 @@ class Mixer:
             "release_ms": release_ms,
             "post_peak_dbfs": calc_peak_dbfs(self.mix),
         }
-        if HAVE_LOUDNORM:
-            meter = pyln.Meter(self.sr)
-            self.report["master_lufs"]["post"] = meter.integrated_loudness(self.mix.T.astype(np.float32))
+        if not HAVE_LOUDNORM:
+            raise RuntimeError("pyloudnorm is required for LUFS reporting")
+        meter = pyln.Meter(self.sr)
+        self.report["master_lufs"]["post"] = meter.integrated_loudness(
+            self.mix.T.astype(np.float32)
+        )
 
     def master_chain(self) -> None:
         assert self.mix is not None
@@ -1116,7 +1337,9 @@ class Mixer:
 
     def save(self, out_path: Path, bitdepth: int) -> None:
         assert self.mix is not None
-        subtype = "PCM_24" if bitdepth == 24 else ("PCM_16" if bitdepth == 16 else "FLOAT")
+        subtype = (
+            "PCM_24" if bitdepth == 24 else ("PCM_16" if bitdepth == 16 else "FLOAT")
+        )
         sf.write(str(out_path), self.mix.T, self.sr, subtype=subtype)
         print(f"Wrote mix: {out_path} | SR={self.sr} BitDepth={bitdepth}")
 
@@ -1187,16 +1410,40 @@ class Mixer:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Automatic stem mixer with YAML config")
-    parser.add_argument("--in", dest="in_dir", required=True, help="Folder containing stems")
+    parser = argparse.ArgumentParser(
+        description="Automatic stem mixer with YAML config"
+    )
+    parser.add_argument(
+        "--in", dest="in_dir", required=True, help="Folder containing stems"
+    )
     parser.add_argument("--out", dest="out_path", default=None, help="Output WAV path")
-    parser.add_argument("--config", dest="config_path", required=True, help="YAML config path")
-    parser.add_argument("--sr", dest="sr", type=int, default=None, help="Override sample rate from config")
+    parser.add_argument(
+        "--config", dest="config_path", required=True, help="YAML config path"
+    )
+    parser.add_argument(
+        "--sr",
+        dest="sr",
+        type=int,
+        default=None,
+        help="Override sample rate from config",
+    )
     parser.add_argument("--bitdepth", type=int, default=24, choices=[16, 24, 32])
     parser.add_argument("--chunk_samples", type=int, default=262144)
-    parser.add_argument("--reference", dest="reference", default=None, help="Optional reference WAV/AIFF/FLAC")
-    parser.add_argument("--analyze-only", action="store_true", help="Analyze stems and write report without rendering mix audio")
-    return parser.parse_args()
+    parser.add_argument(
+        "--reference",
+        dest="reference",
+        default=None,
+        help="Optional reference WAV/AIFF/FLAC",
+    )
+    parser.add_argument(
+        "--analyze-only",
+        action="store_true",
+        help="Analyze stems and write report without rendering mix audio",
+    )
+    args = parser.parse_args()
+    if args.chunk_samples <= 0:
+        parser.error("--chunk_samples must be > 0")
+    return args
 
 
 def main() -> None:
@@ -1207,7 +1454,13 @@ def main() -> None:
     cfg_path = Path(args.config_path)
     reference = Path(args.reference) if args.reference else None
 
-    files = sorted([path for ext in ("*.wav", "*.aif", "*.aiff", "*.flac") for path in in_dir.glob(ext)])
+    files = sorted(
+        [
+            path
+            for ext in ("*.wav", "*.aif", "*.aiff", "*.flac")
+            for path in in_dir.glob(ext)
+        ]
+    )
     if not files:
         print("No stems found.", file=sys.stderr)
         raise SystemExit(1)

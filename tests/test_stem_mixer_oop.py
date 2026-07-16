@@ -12,6 +12,7 @@ import stem_mixer_oop as mixer
 
 try:
     import soundfile as sf
+
     HAVE_SOUNDFILE_FOR_TESTS = True
 except Exception:
     sf = None
@@ -43,7 +44,12 @@ def base_config():
             "vocals": {
                 "hpf_hz": 80.0,
                 "stereo_width": 1.0,
-                "deesser": {"mode": "builtin", "amount": 0.8, "frequency_hz": 6000.0, "ratio": 4.0},
+                "deesser": {
+                    "mode": "builtin",
+                    "amount": 0.8,
+                    "frequency_hz": 6000.0,
+                    "ratio": 4.0,
+                },
                 "compressor": {
                     "threshold_db": -18.0,
                     "ratio": 2.5,
@@ -55,8 +61,18 @@ def base_config():
             },
         },
         "buses": {
-            "default": {"target_rms_dbfs": -20.0, "gain_db": 0.0, "pan": 0.0, "stereo_width": 1.0},
-            "vocals": {"target_rms_dbfs": -18.0, "gain_db": 0.0, "pan": 0.0, "stereo_width": 1.0},
+            "default": {
+                "target_rms_dbfs": -20.0,
+                "gain_db": 0.0,
+                "pan": 0.0,
+                "stereo_width": 1.0,
+            },
+            "vocals": {
+                "target_rms_dbfs": -18.0,
+                "gain_db": 0.0,
+                "pan": 0.0,
+                "stereo_width": 1.0,
+            },
         },
         "sidechain": {"enabled": False},
         "master": {
@@ -69,7 +85,11 @@ def base_config():
             },
             "limiter": {"ceiling_dbfs": -1.0, "release_ms": 100.0},
             "target_lufs": -14.0,
-            "reference_match": {"tonal_balance_mode": "off", "amount": 0.0, "max_tilt_db_per_octave": 3.0},
+            "reference_match": {
+                "tonal_balance_mode": "off",
+                "amount": 0.0,
+                "max_tilt_db_per_octave": 3.0,
+            },
             "multiband": {"enabled": False},
         },
     }
@@ -104,7 +124,10 @@ class StemMixerTests(unittest.TestCase):
 
         self.assertEqual(normalized["buses"]["vocals"]["target_rms_dbfs"], -19.0)
         self.assertEqual(normalized["chains"]["vocals"]["deesser"]["mode"], "external")
-        self.assertEqual(normalized["chains"]["vocals"]["deesser"]["external_deesser_vst3"], "plugin.vst3")
+        self.assertEqual(
+            normalized["chains"]["vocals"]["deesser"]["external_deesser_vst3"],
+            "plugin.vst3",
+        )
         self.assertEqual(normalized["master"]["limiter"]["ceiling_dbfs"], -1.5)
         self.assertGreaterEqual(len(caught), 3)
 
@@ -122,12 +145,110 @@ class StemMixerTests(unittest.TestCase):
             mixer.validate_config(cfg)
 
     def test_peak_limiter_enforces_ceiling(self):
-        y = np.vstack([
-            np.array([0.0, 2.0, -2.0, 0.5], dtype=np.float32),
-            np.array([0.0, -1.5, 1.5, -0.25], dtype=np.float32),
-        ])
+        y = np.vstack(
+            [
+                np.array([0.0, 2.0, -2.0, 0.5], dtype=np.float32),
+                np.array([0.0, -1.5, 1.5, -0.25], dtype=np.float32),
+            ]
+        )
         limited = mixer.apply_peak_limiter(y, 48000, -1.0, 100.0)
         self.assertLessEqual(np.max(np.abs(limited)), mixer.db_to_amp(-1.0) + 1e-5)
+
+    def test_validate_config_rejects_invalid_eq_peaks(self):
+        cfg = base_config()
+        cfg["chains"]["default"]["eq_peaks"] = [
+            {"freq": -100.0, "gain_db": 2.0, "q": 1.0}
+        ]
+        with self.assertRaises(ValueError):
+            mixer.validate_config(cfg)
+        cfg["chains"]["default"]["eq_peaks"] = [
+            {"freq": 100.0, "gain_db": 2.0, "q": -1.0}
+        ]
+        with self.assertRaises(ValueError):
+            mixer.validate_config(cfg)
+        cfg["chains"]["default"]["eq_peaks"] = [{"gain_db": 2.0, "q": 1.0}]
+        with self.assertRaises(ValueError):
+            mixer.validate_config(cfg)
+
+    def test_sidechain_updates_bus_stats(self):
+        cfg = base_config()
+        cfg["sidechain"] = {
+            "enabled": True,
+            "trigger": "drums",
+            "targets": ["bass"],
+            "amount": 1.0,
+            "attack_ms": 1.0,
+            "release_ms": 10.0,
+            "mode": "broadband",
+        }
+
+        t = np.arange(48000) / 48000
+        drum_audio = np.vstack(
+            [np.ones_like(t, dtype=np.float32), np.ones_like(t, dtype=np.float32)]
+        )
+        bass_audio = np.vstack(
+            [np.ones_like(t, dtype=np.float32), np.ones_like(t, dtype=np.float32)]
+        )
+
+        instance = mixer.Mixer(
+            files=[], cfg=cfg, sr_cli=48000, chunk_samples=4096, reference=None
+        )
+
+        drum_bus = mixer.Bus("drums", [FakeStem("drums", drum_audio)], {}, 48000)
+        drum_bus.audio = drum_audio
+        drum_bus.stats["post_rms_dbfs"] = mixer.calc_rms_dbfs(drum_audio)
+
+        bass_bus = mixer.Bus("bass", [FakeStem("bass", bass_audio)], {}, 48000)
+        bass_bus.audio = bass_audio
+        bass_bus.stats["post_rms_dbfs"] = mixer.calc_rms_dbfs(bass_audio)
+
+        instance.buses = {"drums": drum_bus, "bass": bass_bus}
+        pre_duck_rms = bass_bus.stats["post_rms_dbfs"]
+
+        instance.apply_sidechain()
+
+        post_duck_rms = bass_bus.stats["post_rms_dbfs"]
+        self.assertLess(post_duck_rms, pre_duck_rms)
+
+    def test_envelope_follower_empty_array(self):
+        empty = np.array([], dtype=np.float32)
+        out = mixer.envelope_follower(empty, 48000, 1.0, 10.0)
+        self.assertEqual(out.size, 0)
+
+    def test_loudness_normalization_silent_mix(self):
+        cfg = base_config()
+        instance = mixer.Mixer(
+            files=[],
+            cfg=cfg,
+            sr_cli=48000,
+            chunk_samples=4096,
+            reference=None,
+        )
+        instance.mix = np.zeros((2, 48000), dtype=np.float32)
+        instance._apply_loudness_and_reference()
+        self.assertFalse(np.isnan(instance.mix).any())
+        self.assertTrue(
+            any("Mix is silent" in diag for diag in instance.report["diagnostics"])
+        )
+
+    def test_parse_args_invalid_chunk_samples(self):
+        import sys
+
+        with mock.patch.object(
+            sys,
+            "argv",
+            [
+                "stem_mixer_oop.py",
+                "--in",
+                "foo",
+                "--config",
+                "bar",
+                "--chunk_samples",
+                "0",
+            ],
+        ):
+            with self.assertRaises(SystemExit):
+                mixer.parse_args()
 
     def test_builtin_deesser_reduces_high_band_energy(self):
         sr = 48000
@@ -150,14 +271,25 @@ class StemMixerTests(unittest.TestCase):
         self.assertLess(np.max(np.abs(after_high)), np.max(np.abs(before_high)))
 
     def test_bus_normalization_is_role_level(self):
-        tone = np.sin(2 * math.pi * 440 * (np.arange(4800) / 48000.0)).astype(np.float32)
+        tone = np.sin(2 * math.pi * 440 * (np.arange(4800) / 48000.0)).astype(
+            np.float32
+        )
         audio = np.vstack([tone, tone])
-        cfg = {"target_rms_dbfs": -20.0, "gain_db": 0.0, "pan": 0.0, "stereo_width": 1.0}
+        cfg = {
+            "target_rms_dbfs": -20.0,
+            "gain_db": 0.0,
+            "pan": 0.0,
+            "stereo_width": 1.0,
+        }
         one = mixer.Bus("guitar", [FakeStem("guitar", audio)], cfg, 48000)
-        two = mixer.Bus("guitar", [FakeStem("guitar", audio), FakeStem("guitar", audio)], cfg, 48000)
+        two = mixer.Bus(
+            "guitar", [FakeStem("guitar", audio), FakeStem("guitar", audio)], cfg, 48000
+        )
         one.process()
         two.process()
-        self.assertAlmostEqual(one.stats["post_rms_dbfs"], two.stats["post_rms_dbfs"], places=2)
+        self.assertAlmostEqual(
+            one.stats["post_rms_dbfs"], two.stats["post_rms_dbfs"], places=2
+        )
 
     def test_integration_smoke_with_synthetic_audio(self):
         cfg = base_config()
@@ -183,22 +315,45 @@ class StemMixerTests(unittest.TestCase):
         sr = 48000
         t = np.arange(sr) / sr
         library = {
-            "song_vocal.wav": np.vstack([0.2 * np.sin(2 * math.pi * 440 * t), 0.2 * np.sin(2 * math.pi * 440 * t)]).astype(np.float32),
-            "song_drum.wav": np.vstack([0.4 * np.sin(2 * math.pi * 60 * t), 0.4 * np.sin(2 * math.pi * 60 * t)]).astype(np.float32),
-            "song_bass.wav": np.vstack([0.35 * np.sin(2 * math.pi * 80 * t), 0.35 * np.sin(2 * math.pi * 80 * t)]).astype(np.float32),
+            "song_vocal.wav": np.vstack(
+                [
+                    0.2 * np.sin(2 * math.pi * 440 * t),
+                    0.2 * np.sin(2 * math.pi * 440 * t),
+                ]
+            ).astype(np.float32),
+            "song_drum.wav": np.vstack(
+                [0.4 * np.sin(2 * math.pi * 60 * t), 0.4 * np.sin(2 * math.pi * 60 * t)]
+            ).astype(np.float32),
+            "song_bass.wav": np.vstack(
+                [
+                    0.35 * np.sin(2 * math.pi * 80 * t),
+                    0.35 * np.sin(2 * math.pi * 80 * t),
+                ]
+            ).astype(np.float32),
         }
 
         def fake_read(path, target_sr):
             return library[Path(path).name], target_sr
 
-        with mock.patch.object(mixer, "read_audio_file", side_effect=fake_read), \
-            mock.patch.object(mixer, "run_board", side_effect=lambda audio, board, sr, chunk: audio), \
-            mock.patch.object(mixer, "Compressor", side_effect=lambda **kwargs: object()), \
-            mock.patch.object(mixer, "HighpassFilter", side_effect=lambda *args, **kwargs: object()), \
-            mock.patch.object(mixer, "HighShelfFilter", side_effect=lambda *args, **kwargs: object()), \
-            mock.patch.object(mixer, "PeakFilter", side_effect=lambda *args, **kwargs: object()):
+        with mock.patch.object(
+            mixer, "read_audio_file", side_effect=fake_read
+        ), mock.patch.object(
+            mixer, "run_board", side_effect=lambda audio, board, sr, chunk: audio
+        ), mock.patch.object(
+            mixer, "Compressor", side_effect=lambda **kwargs: object()
+        ), mock.patch.object(
+            mixer, "HighpassFilter", side_effect=lambda *args, **kwargs: object()
+        ), mock.patch.object(
+            mixer, "HighShelfFilter", side_effect=lambda *args, **kwargs: object()
+        ), mock.patch.object(
+            mixer, "PeakFilter", side_effect=lambda *args, **kwargs: object()
+        ):
             instance = mixer.Mixer(
-                files=[Path("song_vocal.wav"), Path("song_drum.wav"), Path("song_bass.wav")],
+                files=[
+                    Path("song_vocal.wav"),
+                    Path("song_drum.wav"),
+                    Path("song_bass.wav"),
+                ],
                 cfg=cfg,
                 sr_cli=None,
                 chunk_samples=4096,
@@ -326,7 +481,10 @@ class DeesserRoleTests(unittest.TestCase):
         self.assertIsNone(plugin)
         self.assertIsNone(plug_path)
         self.assertTrue(
-            any("no external_deesser_vst3 path configured" in d for d in stem.diagnostics),
+            any(
+                "no external_deesser_vst3 path configured" in d
+                for d in stem.diagnostics
+            ),
             f"expected 'no path configured' diagnostic, got: {stem.diagnostics}",
         )
 
@@ -369,14 +527,22 @@ class FullPipelineIntegrationTests(unittest.TestCase):
             # Stereo drum (slightly decorrelated channels).
             drum_l = (0.4 * np.sin(2 * math.pi * 60 * t)).astype(np.float32)
             drum_r = (0.4 * np.sin(2 * math.pi * 60 * t + 0.1)).astype(np.float32)
-            sf.write(str(stems_dir / "song_drum.wav"),
-                     np.vstack([drum_l, drum_r]).T, sr, subtype="FLOAT")
+            sf.write(
+                str(stems_dir / "song_drum.wav"),
+                np.vstack([drum_l, drum_r]).T,
+                sr,
+                subtype="FLOAT",
+            )
 
             # Stereo bass.
             bass_l = (0.35 * np.sin(2 * math.pi * 80 * t)).astype(np.float32)
             bass_r = (0.35 * np.sin(2 * math.pi * 80 * t + 0.05)).astype(np.float32)
-            sf.write(str(stems_dir / "song_bass.wav"),
-                     np.vstack([bass_l, bass_r]).T, sr, subtype="FLOAT")
+            sf.write(
+                str(stems_dir / "song_bass.wav"),
+                np.vstack([bass_l, bass_r]).T,
+                sr,
+                subtype="FLOAT",
+            )
 
             cfg = base_config()
             # Exercise the sidechain path too — low_band mode pulls in split_low_high.
@@ -453,10 +619,18 @@ class ReferenceCacheTests(unittest.TestCase):
         sr = cfg["sample_rate"]
         t = np.arange(sr) / sr
         library = {
-            "song_vocal.wav": np.vstack([0.2 * np.sin(2 * math.pi * 440 * t)] * 2).astype(np.float32),
-            "song_drum.wav": np.vstack([0.4 * np.sin(2 * math.pi * 60 * t)] * 2).astype(np.float32),
-            "song_bass.wav": np.vstack([0.35 * np.sin(2 * math.pi * 80 * t)] * 2).astype(np.float32),
-            "ref.wav": np.vstack([0.3 * np.sin(2 * math.pi * 200 * t)] * 2).astype(np.float32),
+            "song_vocal.wav": np.vstack(
+                [0.2 * np.sin(2 * math.pi * 440 * t)] * 2
+            ).astype(np.float32),
+            "song_drum.wav": np.vstack([0.4 * np.sin(2 * math.pi * 60 * t)] * 2).astype(
+                np.float32
+            ),
+            "song_bass.wav": np.vstack(
+                [0.35 * np.sin(2 * math.pi * 80 * t)] * 2
+            ).astype(np.float32),
+            "ref.wav": np.vstack([0.3 * np.sin(2 * math.pi * 200 * t)] * 2).astype(
+                np.float32
+            ),
         }
 
         ref_reads = 0
@@ -467,14 +641,25 @@ class ReferenceCacheTests(unittest.TestCase):
                 ref_reads += 1
             return library[Path(path).name], target_sr
 
-        with mock.patch.object(mixer, "read_audio_file", side_effect=counting_read), \
-            mock.patch.object(mixer, "run_board", side_effect=lambda audio, board, sr, chunk: audio), \
-            mock.patch.object(mixer, "Compressor", side_effect=lambda **kwargs: object()), \
-            mock.patch.object(mixer, "HighpassFilter", side_effect=lambda *args, **kwargs: object()), \
-            mock.patch.object(mixer, "HighShelfFilter", side_effect=lambda *args, **kwargs: object()), \
-            mock.patch.object(mixer, "PeakFilter", side_effect=lambda *args, **kwargs: object()):
+        with mock.patch.object(
+            mixer, "read_audio_file", side_effect=counting_read
+        ), mock.patch.object(
+            mixer, "run_board", side_effect=lambda audio, board, sr, chunk: audio
+        ), mock.patch.object(
+            mixer, "Compressor", side_effect=lambda **kwargs: object()
+        ), mock.patch.object(
+            mixer, "HighpassFilter", side_effect=lambda *args, **kwargs: object()
+        ), mock.patch.object(
+            mixer, "HighShelfFilter", side_effect=lambda *args, **kwargs: object()
+        ), mock.patch.object(
+            mixer, "PeakFilter", side_effect=lambda *args, **kwargs: object()
+        ):
             instance = mixer.Mixer(
-                files=[Path("song_vocal.wav"), Path("song_drum.wav"), Path("song_bass.wav")],
+                files=[
+                    Path("song_vocal.wav"),
+                    Path("song_drum.wav"),
+                    Path("song_bass.wav"),
+                ],
                 cfg=cfg,
                 sr_cli=None,
                 chunk_samples=4096,
