@@ -1,5 +1,6 @@
 import copy
 import math
+import os
 import tempfile
 import unittest
 import warnings
@@ -768,6 +769,148 @@ class RoleDetectionTests(unittest.TestCase):
         self.assertEqual(self._detect("foo_bar.wav"), "default")
         self.assertEqual(self._detect("submix.wav"), "default")
 
+
+
+class ReferenceExclusionTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.stems = self.root / "stems"
+        self.stems.mkdir()
+        self.output = self.root / "mix.wav"
+        self.config = Path(__file__).resolve().parents[1] / "config.yaml"
+
+    def write_tone(self, path, frames=24000):
+        samples = 0.1 * np.sin(2 * np.pi * 440 * np.arange(frames) / 48000)
+        sf.write(path, samples, 48000)
+
+    def run_mixer(self, *extra, output=None):
+        args = [
+            "stem_mixer_oop.py",
+            "--in", str(self.stems),
+            "--config", str(self.config),
+            "--out", str(output if output is not None else self.output),
+            *extra,
+        ]
+        with mock.patch("sys.argv", args), mock.patch("builtins.print"):
+            mixer.main()
+
+    def _stem_names(self, reference):
+        return [
+            path.name
+            for path in mixer.exclude_reference_stem(
+                mixer.list_stem_files(self.stems), reference
+            )
+        ]
+
+    def test_reference_identity_covers_relative_paths_and_aliases(self):
+        reference = self.stems / "reference.wav"
+        self.write_tone(reference)
+        self.write_tone(self.stems / "vocal.wav")
+        self.write_tone(self.stems / "reference_bed.wav")
+        discovered = ["reference.wav", "reference_bed.wav", "vocal.wav"]
+
+        self.assertEqual(
+            self._stem_names(None),
+            discovered,
+        )
+        outside = self.root / "favorite_mix.wav"
+        self.write_tone(outside)
+        self.assertEqual(self._stem_names(outside), discovered)
+
+        relative = Path(os.path.relpath(reference))
+        dotted = self.stems / ".." / self.stems.name / reference.name
+        for alias in (reference, relative, dotted):
+            with self.subTest(alias=str(alias)):
+                self.assertEqual(
+                    self._stem_names(alias),
+                    ["reference_bed.wav", "vocal.wav"],
+                )
+
+        cased = reference.with_name("Reference.WAV")
+        if cased.exists():
+            self.assertEqual(
+                self._stem_names(cased),
+                ["reference_bed.wav", "vocal.wav"],
+            )
+
+    def test_reference_hardlink_is_excluded_when_supported(self):
+        reference = self.stems / "reference.wav"
+        alias = self.stems / "reference_alias.wav"
+        self.write_tone(reference)
+        self.write_tone(self.stems / "vocal.wav")
+        try:
+            os.link(reference, alias)
+        except OSError as exc:
+            self.skipTest(f"hard links are not supported here: {exc}")
+
+        self.assertEqual(self._stem_names(reference), ["vocal.wav"])
+        self.assertEqual(self._stem_names(alias), ["vocal.wav"])
+
+    def test_reference_symlink_is_excluded_when_supported(self):
+        reference = self.stems / "reference.wav"
+        alias = self.stems / "reference_link.wav"
+        self.write_tone(reference)
+        self.write_tone(self.stems / "vocal.wav")
+        try:
+            alias.symlink_to(reference)
+        except OSError as exc:
+            self.skipTest(f"symlinks are not supported here: {exc}")
+
+        self.assertEqual(self._stem_names(reference), ["vocal.wav"])
+        self.assertEqual(self._stem_names(alias), ["vocal.wav"])
+
+    def test_render_excludes_reference_inside_input_directory(self):
+        self.write_tone(self.stems / "vocal.wav")
+        self.write_tone(self.stems / "reference_bed.wav")
+        reference = self.stems / "reference.wav"
+        loud = 0.8 * np.sin(2 * np.pi * 880 * np.arange(24000) / 48000)
+        sf.write(reference, loud, 48000)
+
+        inside_out = self.root / "inside.wav"
+        relative = Path(os.path.relpath(reference))
+        self.run_mixer("--reference", str(relative), output=inside_out)
+        report = (self.root / "inside_report.txt").read_text(encoding="utf-8")
+        self.assertIn("- vocal.wav -> role=", report)
+        self.assertIn("- reference_bed.wav -> role=", report)
+        self.assertNotRegex(report, r"(?m)^- reference\.wav ->")
+        inside_audio, _ = sf.read(inside_out)
+        self.assertTrue(np.isfinite(inside_audio).all())
+        self.assertGreater(float(np.max(np.abs(inside_audio))), 0.0)
+
+        moved = self.root / "favorite_mix.wav"
+        reference.replace(moved)
+        outside_out = self.root / "outside.wav"
+        self.run_mixer("--reference", str(moved), output=outside_out)
+        np.testing.assert_array_equal(inside_audio, sf.read(outside_out)[0])
+
+    def test_analyze_only_excludes_reference_alias(self):
+        self.write_tone(self.stems / "vocal.wav")
+        reference = self.stems / "reference.wav"
+        self.write_tone(reference)
+        alias = self.stems / ".." / self.stems.name / reference.name
+        output = self.root / "analysis.wav"
+        self.run_mixer(
+            "--analyze-only", "--reference", str(alias), output=output
+        )
+        self.assertFalse(output.exists())
+        report = (self.root / "analysis_report.txt").read_text(encoding="utf-8")
+        self.assertIn("- vocal.wav -> role=", report)
+        self.assertNotRegex(report, r"(?m)^- reference\.wav ->")
+
+    def test_excluding_reference_can_leave_no_stems(self):
+        reference = self.stems / "reference.wav"
+        self.write_tone(reference)
+        for extra in ((), ("--analyze-only",)):
+            with self.subTest(analyze_only=bool(extra)):
+                with self.assertRaisesRegex(
+                    SystemExit,
+                    "No stems left after excluding the reference file",
+                ):
+                    self.run_mixer("--reference", str(reference), *extra)
+                self.assertFalse(self.output.exists())
+                self.assertFalse((self.root / "mix_report.txt").exists())
 
 if __name__ == "__main__":
     unittest.main()

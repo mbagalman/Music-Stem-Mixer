@@ -217,6 +217,8 @@ DEFAULT_REFERENCE_MATCH: ReferenceMatchCfg = {
     "max_tilt_db_per_octave": 3.0,
 }
 
+AUDIO_EXTENSIONS = {".wav", ".aif", ".aiff", ".flac"}
+
 
 # ---------- Helpers ----------
 def require_runtime_dependencies() -> None:
@@ -1409,6 +1411,51 @@ class Mixer:
         return report_path
 
 
+def list_stem_files(in_dir: Path) -> List[Path]:
+    """Audio files in `in_dir`, matched case-insensitively.
+
+    pathlib glob on macOS and Linux does not treat ``*.wav`` as ``*.WAV``.
+    """
+    if not in_dir.is_dir():
+        raise SystemExit(f"Input folder not found: {in_dir}")
+    return sorted(
+        (
+            path
+            for path in in_dir.iterdir()
+            if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS
+        ),
+        key=lambda path: path.name.casefold(),
+    )
+
+
+def paths_identify_same_file(left: Path, right: Path) -> bool:
+    """True when both paths name the same filesystem object.
+
+    ``Path.samefile`` covers hard links, symlinks, and other aliases the
+    platform can resolve. Resolved paths cover relative paths and ``..``.
+    """
+    if left.exists() and right.exists():
+        try:
+            if left.samefile(right):
+                return True
+        except OSError:
+            pass
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return False
+
+
+def exclude_reference_stem(
+    files: Iterable[Path], reference: Optional[Path]
+) -> List[Path]:
+    """Drop ``--reference`` from discovered stems, matched by file identity."""
+    if reference is None:
+        return list(files)
+    return [path for path in files if not paths_identify_same_file(path, reference)]
+
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Automatic stem mixer with YAML config"
@@ -1433,7 +1480,10 @@ def parse_args() -> argparse.Namespace:
         "--reference",
         dest="reference",
         default=None,
-        help="Optional reference WAV/AIFF/FLAC",
+        help=(
+            "Optional reference WAV/AIFF/FLAC. A reference inside --in is "
+            "excluded from the stem mix."
+        ),
     )
     parser.add_argument(
         "--analyze-only",
@@ -1454,14 +1504,14 @@ def main() -> None:
     cfg_path = Path(args.config_path)
     reference = Path(args.reference) if args.reference else None
 
-    files = sorted(
-        [
-            path
-            for ext in ("*.wav", "*.aif", "*.aiff", "*.flac")
-            for path in in_dir.glob(ext)
-        ]
-    )
+    discovered = list_stem_files(in_dir)
+    files = exclude_reference_stem(discovered, reference)
     if not files:
+        if reference is not None and discovered:
+            raise SystemExit(
+                "No stems left after excluding the reference file: "
+                f"{reference}"
+            )
         print("No stems found.", file=sys.stderr)
         raise SystemExit(1)
     if out_path is None and not args.analyze_only:

@@ -124,7 +124,7 @@ python stem_mixer_oop.py \
 * `--sr`: If your stems are mismatched, set a target (44100 or 48000 are common).
 * `--chunk_samples`: Effect-chain block size (default `262144`). Doesn't shrink the in-memory stems; see *Memory and performance*.
 * `--bitdepth`: Use 24 for high-quality; 16 if you specifically need CD standard.
-* `--reference`: Matches loudness and can optionally report/apply spectral tilt guidance.
+* `--reference`: Matches loudness and can optionally report/apply spectral tilt guidance. If that file is inside `--in`, it is left out of the stem mix. Matching uses file identity, so relative paths and aliases of the same file are excluded too.
 * `--analyze-only`: Loads stems, checks alignment/hotness/clipping/role counts, and writes the report without rendering audio. With `--out`, the report is named after it (e.g. `mix_report.txt` for `--out mix.wav`); without `--out`, it writes `analysis_report.txt` in the working directory.
 
 ---
@@ -298,7 +298,10 @@ The script holds every input stem and the rendered mix in RAM as 32-bit float st
 ## Troubleshooting
 
 **“No stems found.”**
-Check your path and extensions: only `.wav`, `.aif`, `.aiff`, `.flac` are scanned.
+Check that the folder exists and that the stems are `.wav`, `.aif`, `.aiff`, or `.flac`. Capitalization does not matter (`.WAV` is picked up). A missing folder reports `Input folder not found` instead.
+
+**“No stems left after excluding the reference file”**
+Every audio file in `--in` was the `--reference` file, or another name for that same file. Keep the reference outside the stem folder, or add the stems you want mixed.
 
 **“Script crashes complaining about missing packages”**
 Ensure you have activated your virtual environment and run `pip install -r requirements.txt`. The script strictly enforces its dependencies (`scipy`, `numba`, `pyloudnorm`, etc.) and will not run without them.
