@@ -26,6 +26,8 @@ Reject NaN and infinities across numeric settings with field-specific messages. 
 
 ### MSM-03 [P1] Review and land the current local mixer improvements
 
+**Status:** Done — 2026-12-12.
+
 The review passed 47 tests against a working tree with pending mixer, test, preset, and guide changes.
 
 **Acceptance criteria**

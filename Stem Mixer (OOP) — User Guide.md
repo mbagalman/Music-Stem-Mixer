@@ -122,7 +122,7 @@ python stem_mixer_oop.py \
 **When to tweak options**
 
 * `--sr`: If your stems are mismatched, set a target (44100 or 48000 are common).
-* `--chunk_samples`: Effect-chain block size (default `262144`). Doesn't shrink the in-memory stems; see *Memory and performance*.
+* `--chunk_samples`: Effect-chain block size (default `262144`). Plugin state carries across blocks, so the size does not change the mix. It also does not shrink the in-memory stems; see *Memory and performance*.
 * `--bitdepth`: Use 24 for high-quality; 16 if you specifically need CD standard.
 * `--reference`: Matches loudness and can optionally report/apply spectral tilt guidance. If that file is inside `--in`, it is left out of the stem mix. Matching uses file identity, so relative paths and aliases of the same file are excluded too.
 * `--analyze-only`: Loads stems, checks alignment/hotness/clipping/role counts, and writes the report without rendering audio. With `--out`, the report is named after it (e.g. `mix_report.txt` for `--out mix.wav`); without `--out`, it writes `analysis_report.txt` in the working directory.
@@ -170,7 +170,7 @@ chains:
       attack_ms: 10.0
       release_ms: 80.0
       makeup_db: 0.0
-    parallel_comp_blend: 0.0    # 0..1 (NY comp blend; drums often ~0.3)
+    parallel_comp_blend: 0.0    # 0..1; mixes the compressed stem with a crushed copy of the pre-compressor audio
 ```
 
 **Guidelines**
@@ -178,7 +178,7 @@ chains:
 * **Vocals/bass**: keep **narrow** (`stereo_width` ≤ 1.0) for center focus.
 * **Guitars/keys/drums**: **wider** (1.0–1.3) adds space.
 * Use **EQ peaks** sparingly (±1–2 dB) unless fixing a clear problem.
-* **Parallel comp**: great on **drums** for punch (`0.2–0.4`).
+* **Parallel comp**: mixes the serial compressor with a crushed copy of the audio from before that compressor. `0.2–0.4` on drums adds punch.
 
 ### 3) Role buses
 
@@ -280,7 +280,7 @@ master:
 ### Reading the report
 
 * **Per-stem RMS**: sanity-check balance (e.g., vocals around -20 dBFS, drums -18 dBFS).
-* **Post-LUFS**: confirms loudness target (or reference match).
+* **Post-LUFS**: loudness after the limiter. Heavy limiting can leave this short of the target. `post_prelimit` is the match from before the limiter.
 * **Ceiling**: final peak normalization after limiting.
 
 ---
@@ -289,8 +289,8 @@ master:
 
 The script holds every input stem and the rendered mix in RAM as 32-bit float stereo. Rule of thumb at 48 kHz: **~22 MB per minute per stereo stem**. A 4-minute song with 6 stems is roughly **530 MB of input audio**, plus another ~90 MB for the rendered mix and intermediate buffers. If you're mixing long sessions or many stems on a low-RAM laptop, render shorter sections at a time.
 
-* `--chunk_samples` controls the block size used **inside** each Pedalboard effect call. It does **not** shrink the in-memory stems — the full audio is loaded regardless. The default (`262144`) is fine for most cases; lowering it (e.g. `131072`, `65536`) can reduce peak memory *inside* a single effect chain but won't change overall RAM usage materially.
-* Multiband and mono-below use zero-phase crossovers (`sosfiltfilt`), which achieve perfect magnitude/phase reconstruction but are non-causal. Be aware they may introduce slight pre-ringing on sharp transients. Disable them for very long tracks if performance matters.
+* `--chunk_samples` is the block size passed to each Pedalboard chain. Compressor and filter state is kept from one block to the next, so a smaller block does not change the rendered audio. It also does not change RAM use in any meaningful way: every stem and the mix are already loaded in full. The default (`262144`) is a good fit for a normal song.
+* Multiband, mono-below, de-essing, and low-band sidechain use zero-phase crossovers (`sosfiltfilt`). The high band of each split is the original minus the low band, so the bands sum back to the input. The filters are non-causal and can pre-ring on sharp transients. Mono-below then sums the low band to mono, which is the point of that control. Disable multiband on very long tracks if the extra passes are slow.
 * The peak limiter and envelope follower rely on Numba JIT acceleration to process long mixes efficiently. The `numba` package is strictly required.
 
 ---
@@ -367,7 +367,7 @@ python stem_mixer_oop.py --in ./stems --out ./mix.wav --config ./config.yaml \
   --chunk_samples 65536
 ```
 
-Lowers the per-effect block size used inside Pedalboard. Note that this does **not** materially reduce overall memory — every stem is still loaded into RAM in full. To genuinely reduce RAM use, render fewer or shorter stems per run.
+Lowers the per-effect block size used inside Pedalboard. State is kept across blocks, so this does not change the mix, and it does not materially reduce memory — every stem is still loaded into RAM in full. To genuinely reduce RAM use, render fewer or shorter stems per run.
 
 ---
 

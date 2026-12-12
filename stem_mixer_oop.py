@@ -216,7 +216,13 @@ DEFAULT_REFERENCE_MATCH: ReferenceMatchCfg = {
     "amount": 0.5,
     "max_tilt_db_per_octave": 3.0,
 }
-
+# Crushed path of parallel_comp_blend. The blend is between the serial
+# compressor output and this compressor running on the pre-compressor audio.
+PARALLEL_COMP_THRESHOLD_DB = -30.0
+PARALLEL_COMP_RATIO = 10.0
+PARALLEL_COMP_ATTACK_MS = 0.5
+PARALLEL_COMP_RELEASE_MS = 50.0
+LUFS_BLOCK_SECONDS = 0.400
 AUDIO_EXTENSIONS = {".wav", ".aif", ".aiff", ".flac"}
 
 
@@ -275,16 +281,22 @@ def apply_gain_db(y: np.ndarray, gain_db: float) -> np.ndarray:
 
 
 def calc_rms_dbfs(y: np.ndarray) -> float:
+    if y.size == 0:
+        return -120.0
     eps = 1e-12
     rms = float(np.sqrt(np.mean(np.square(y)) + eps))
     return amp_to_db(rms)
 
 
 def calc_peak_dbfs(y: np.ndarray) -> float:
+    if y.size == 0:
+        return -120.0
     return amp_to_db(float(np.max(np.abs(y))))
 
 
 def safe_peak_normalize(y: np.ndarray, peak_dbfs: float = -1.0) -> np.ndarray:
+    if y.size == 0:
+        return y
     peak = float(np.max(np.abs(y)))
     if peak <= 0:
         return y
@@ -295,7 +307,7 @@ def safe_peak_normalize(y: np.ndarray, peak_dbfs: float = -1.0) -> np.ndarray:
 def apply_stereo_width(
     y: np.ndarray, width: float, normalize_peaks: bool = True
 ) -> np.ndarray:
-    if y.shape[0] != 2 or abs(width - 1.0) < 1e-6:
+    if y.size == 0 or y.shape[0] != 2 or abs(width - 1.0) < 1e-6:
         return y
     left, right = y[0], y[1]
     mid = 0.5 * (left + right)
@@ -335,6 +347,15 @@ def warn_deprecated(message: str) -> None:
     warnings.warn(message, UserWarning, stacklevel=2)
 
 
+def _coerce_yaml_off(value: Any) -> Any:
+    """YAML 1.1 reads an unquoted off as boolean False."""
+    if value is False:
+        return "off"
+    if isinstance(value, str):
+        return value.strip().lower()
+    return value
+
+
 def _validate_positive(value: float, label: str) -> None:
     if float(value) <= 0.0:
         raise ValueError(f"{label} must be > 0, got {value}")
@@ -350,8 +371,55 @@ def _validate_range(value: float, label: str, lo: float, hi: float) -> None:
         raise ValueError(f"{label} out of range ({lo}..{hi}), got {value}")
 
 
+def _validate_finite(value: Any, label: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be finite, got {value}")
+    return number
+
+
+def _validate_cutoff(value: Any, label: str, sample_rate: float) -> None:
+    freq = _validate_finite(value, label)
+    nyquist = float(sample_rate) / 2.0
+    if freq <= 0.0 or freq >= nyquist:
+        raise ValueError(
+            f"{label} must be > 0 and below Nyquist ({nyquist:.1f} Hz), got {freq}"
+        )
+
+
+def _validate_compressor(comp: Dict[str, Any], label: str) -> None:
+    if "threshold_db" not in comp:
+        raise ValueError(f"{label}.threshold_db is required")
+    _validate_finite(comp["threshold_db"], f"{label}.threshold_db")
+    _validate_ratio(
+        _validate_finite(comp.get("ratio", 1.0), f"{label}.ratio"), f"{label}.ratio"
+    )
+    _validate_positive(
+        _validate_finite(comp.get("attack_ms", 1.0), f"{label}.attack_ms"),
+        f"{label}.attack_ms",
+    )
+    _validate_positive(
+        _validate_finite(comp.get("release_ms", 1.0), f"{label}.release_ms"),
+        f"{label}.release_ms",
+    )
+    if "makeup_db" in comp:
+        _validate_finite(comp["makeup_db"], f"{label}.makeup_db")
+
+
+def _create_compressor(comp: CompCfg) -> Any:
+    return Compressor(
+        threshold_db=float(comp["threshold_db"]),
+        ratio=float(comp.get("ratio", 1.0)),
+        attack_ms=float(comp.get("attack_ms", 1.0)),
+        release_ms=float(comp.get("release_ms", 1.0)),
+    )
+
+
 def resample_audio(y: np.ndarray, src_sr: int, target_sr: int) -> np.ndarray:
-    if src_sr == target_sr:
+    if y.size == 0 or src_sr == target_sr:
         return y
     if HAVE_SCIPY:
         gcd = math.gcd(int(src_sr), int(target_sr))
@@ -405,24 +473,57 @@ def lr4_sos(cut_hz: float, sr: int, btype: str) -> np.ndarray:
     return np.vstack([sos2, sos2])
 
 
+def _apply_lr4(x: np.ndarray, cut_hz: float, sr: int, btype: str) -> np.ndarray:
+    if x.size == 0:
+        return x
+    sos = lr4_sos(cut_hz, sr, btype)
+    # Each LR4 filter has two second-order sections. Short clips cannot
+    # accommodate the usual padding, so use the available samples.
+    default_padlen = 3 * (2 * len(sos) + 1)
+    padlen = x.shape[-1] - 1 if x.shape[-1] <= default_padlen else None
+    return signal.sosfiltfilt(sos, x, padlen=padlen)
+
+
 def lr4_lowpass(x: np.ndarray, cut_hz: float, sr: int) -> np.ndarray:
-    sos = lr4_sos(cut_hz, sr, "lowpass")
-    return signal.sosfiltfilt(sos, x)
+    return _apply_lr4(x, cut_hz, sr, "lowpass")
 
 
 def lr4_highpass(x: np.ndarray, cut_hz: float, sr: int) -> np.ndarray:
-    sos = lr4_sos(cut_hz, sr, "highpass")
-    return signal.sosfiltfilt(sos, x)
+    return _apply_lr4(x, cut_hz, sr, "highpass")
 
 
 def split_low_high(
     y: np.ndarray, cut_hz: float, sr: int
 ) -> Tuple[np.ndarray, np.ndarray]:
+    if y.size == 0:
+        return y.copy(), np.zeros_like(y)
     if not HAVE_SCIPY:
         raise RuntimeError("scipy is required for split_low_high")
     low = np.vstack([lr4_lowpass(y[0], cut_hz, sr), lr4_lowpass(y[1], cut_hz, sr)])
+    # Residual high band, so low + high reconstructs the input.
     high = y - low
     return low, high
+
+
+def split_into_bands(
+    y: np.ndarray, cuts_hz: Iterable[float], sr: int
+) -> List[np.ndarray]:
+    """Split into complementary bands that sum back to `y`.
+
+    `cuts_hz` must be strictly ascending. Band 0 is below the first cut, the
+    last band is the residual above the last cut, and each middle band is the
+    lowpass of whatever the previous cut left behind.
+    """
+    cuts = [float(cut) for cut in cuts_hz]
+    if y.size == 0:
+        return [y.copy() for _ in range(len(cuts) + 1)]
+    bands: List[np.ndarray] = []
+    rest = y
+    for cut in cuts:
+        low, rest = split_low_high(rest, cut, sr)
+        bands.append(low)
+    bands.append(rest)
+    return bands
 
 
 def apply_mono_below(y: np.ndarray, cut_hz: float, sr: int) -> np.ndarray:
@@ -434,6 +535,8 @@ def apply_mono_below(y: np.ndarray, cut_hz: float, sr: int) -> np.ndarray:
 
 
 def apply_builtin_deesser(y: np.ndarray, sr: int, cfg: DeesserCfg) -> np.ndarray:
+    if y.size == 0:
+        return y
     frequency_hz = float(cfg.get("frequency_hz", DEFAULT_DEESSER["frequency_hz"]))
     threshold_db = float(cfg.get("threshold_db", DEFAULT_DEESSER["threshold_db"]))
     ratio = float(cfg.get("ratio", DEFAULT_DEESSER["ratio"]))
@@ -484,6 +587,8 @@ if HAVE_NUMBA:
 def apply_peak_limiter(
     y: np.ndarray, sr: int, ceiling_dbfs: float, release_ms: float
 ) -> np.ndarray:
+    if y.size == 0:
+        return y
     ceiling_amp = db_to_amp(ceiling_dbfs)
     release_coeff = math.exp(-1.0 / (sr * (release_ms / 1000.0)))
     peaks = np.max(np.abs(y), axis=0).astype(np.float32, copy=False)
@@ -492,24 +597,58 @@ def apply_peak_limiter(
 
 
 def compute_spectral_tilt(y: np.ndarray, sr: int) -> float:
+    """Slope of the magnitude spectrum in dB per octave.
+
+    FFT bins are spaced linearly in Hz, so a fit against every bin lets the
+    top octave outvote the bass. Levels are averaged in 1/3-octave bands first
+    so each part of the spectrum gets one vote.
+    """
+    if y.size == 0:
+        return 0.0
     mono = np.mean(y, axis=0)
     if mono.size < 64:
         return 0.0
-    spec = np.fft.rfft(mono)
+    spec = np.abs(np.fft.rfft(mono))
     freqs = np.fft.rfftfreq(mono.size, d=1.0 / sr)
-    mask = (freqs >= 40.0) & (freqs <= min(16000.0, sr / 2.0 - 1.0))
-    if not np.any(mask):
+    f_lo = 40.0
+    f_hi = min(16000.0, sr / 2.0 - 1.0)
+    if f_hi <= f_lo * 2.0:
         return 0.0
-    mags_db = 20.0 * np.log10(np.abs(spec[mask]) + 1e-9)
-    octaves = np.log2(freqs[mask] / 1000.0)
-    slope, _ = np.polyfit(octaves, mags_db, 1)
-    return float(slope)
+    n_octaves = math.log2(f_hi / f_lo)
+    n_bands = max(2, int(round(n_octaves * 3.0)))
+    edges = f_lo * np.power(2.0, np.linspace(0.0, n_octaves, n_bands + 1))
+    centers: List[float] = []
+    levels: List[float] = []
+    for i in range(n_bands):
+        if i == n_bands - 1:
+            mask = (freqs >= edges[i]) & (freqs <= edges[i + 1])
+        else:
+            mask = (freqs >= edges[i]) & (freqs < edges[i + 1])
+        if not np.any(mask):
+            continue
+        mag = float(np.mean(spec[mask]))
+        if not math.isfinite(mag) or mag <= 0.0:
+            continue
+        centers.append(math.sqrt(float(edges[i]) * float(edges[i + 1])))
+        levels.append(20.0 * math.log10(mag + 1e-12))
+    if len(centers) < 2:
+        return 0.0
+    octaves = np.log2(np.asarray(centers) / 1000.0)
+    slope, _intercept = np.polyfit(octaves, np.asarray(levels, dtype=np.float64), 1)
+    slope_f = float(slope)
+    if not math.isfinite(slope_f):
+        return 0.0
+    return slope_f
 
 
 def apply_spectral_tilt(
     y: np.ndarray, sr: int, tilt_db_per_octave: float
 ) -> np.ndarray:
-    if abs(tilt_db_per_octave) < 1e-6:
+    if (
+        y.size == 0
+        or not math.isfinite(tilt_db_per_octave)
+        or abs(tilt_db_per_octave) < 1e-6
+    ):
         return y
     out = np.empty_like(y)
     for ch in range(y.shape[0]):
@@ -523,21 +662,49 @@ def apply_spectral_tilt(
     return safe_peak_normalize(out, calc_peak_dbfs(y))
 
 
+def integrated_lufs(audio: np.ndarray, sr: int) -> Optional[float]:
+    """Integrated loudness, or None when the audio is too short or silent.
+
+    pyloudnorm raises when the buffer is shorter than its 400 ms block.
+    """
+    if audio.ndim != 2 or audio.shape[1] < LUFS_BLOCK_SECONDS * float(sr):
+        return None
+    if not HAVE_LOUDNORM:
+        raise RuntimeError("pyloudnorm is required for LUFS measurement")
+    value = float(
+        pyln.Meter(sr).integrated_loudness(np.asarray(audio.T, dtype=np.float32))
+    )
+    if not math.isfinite(value):
+        return None
+    return value
+
+
 def run_board(
     audio: np.ndarray, board: Iterable[Any], sr: int, chunk_samples: int
 ) -> np.ndarray:
+    """Let Pedalboard manage processing blocks and compensate for plugin latency."""
     board_list = list(board)
-    if not board_list:
+    if not board_list or audio.size == 0:
         return audio
     if not HAVE_PEDALBOARD:
         raise RuntimeError("Pedalboard is required for processing effects")
-    pedalboard = Pedalboard(board_list)
-    out = np.empty_like(audio)
-    n = audio.shape[1]
-    for start in range(0, n, chunk_samples):
-        end = min(start + chunk_samples, n)
-        out[:, start:end] = pedalboard.process(audio[:, start:end].T, sr).T
-    return out
+    n_channels = int(audio.shape[0])
+    n_samples = int(audio.shape[1])
+    # Pedalboard infers channels from the shorter axis of the input array.
+    work = audio
+    if n_samples <= n_channels:
+        pad = n_channels + 1 - n_samples
+        work = np.pad(audio, ((0, 0), (0, pad)))
+    rendered = Pedalboard(board_list).process(
+        np.ascontiguousarray(work, dtype=np.float32),
+        float(sr),
+        buffer_size=int(chunk_samples),
+    )
+    if rendered.shape != work.shape:
+        raise RuntimeError(
+            f"Effect returned shape {rendered.shape}, expected {work.shape}"
+        )
+    return np.ascontiguousarray(rendered[:, :n_samples], dtype=audio.dtype)
 
 
 def read_audio_file(path: Path, target_sr: int) -> Tuple[np.ndarray, int]:
@@ -545,7 +712,13 @@ def read_audio_file(path: Path, target_sr: int) -> Tuple[np.ndarray, int]:
         raise RuntimeError("soundfile is required to read audio")
     audio, src_sr = sf.read(str(path), always_2d=True)
     audio = audio.T.astype(np.float32)
-    audio = stereoify(audio)
+    # SoundFile supplies the channel axis, even for a one- or two-frame file.
+    if audio.shape[0] == 1:
+        audio = stereoify(audio[0])
+    elif audio.shape[0] != 2:
+        raise ValueError(
+            f"Unsupported channel layout {audio.shape}; expected mono or stereo input"
+        )
     if src_sr != target_sr:
         audio = resample_audio(audio, src_sr, target_sr)
         src_sr = target_sr
@@ -580,6 +753,9 @@ def normalize_config(cfg: Dict[str, Any]) -> FullConfig:
         master["limiter"]["ceiling_dbfs"] = float(master["limiter_ceil_dbfs"])
     master.setdefault("reference_match", {})
     master["reference_match"] = {**DEFAULT_REFERENCE_MATCH, **master["reference_match"]}
+    master["reference_match"]["tonal_balance_mode"] = _coerce_yaml_off(
+        master["reference_match"].get("tonal_balance_mode", "off")
+    )
 
     buses = cfg["buses"]
     buses.setdefault("default", dict(DEFAULT_BUS))
@@ -597,6 +773,10 @@ def normalize_config(cfg: Dict[str, Any]) -> FullConfig:
             )
         elif "deesser" in chain:
             chain["deesser"] = {**DEFAULT_DEESSER, **chain["deesser"]}
+        if "deesser" in chain:
+            chain["deesser"]["mode"] = _coerce_yaml_off(
+                chain["deesser"].get("mode", "off")
+            )
 
         bus_cfg = dict(DEFAULT_BUS)
         bus_cfg.update(buses.get(role, {}))
@@ -613,7 +793,8 @@ def normalize_config(cfg: Dict[str, Any]) -> FullConfig:
 def validate_config(cfg: FullConfig) -> None:
     if "sample_rate" not in cfg:
         raise ValueError("sample_rate is required")
-    _validate_positive(float(cfg["sample_rate"]), "sample_rate")
+    sample_rate = _validate_finite(cfg["sample_rate"], "sample_rate")
+    _validate_positive(sample_rate, "sample_rate")
 
     if "chains" not in cfg or "default" not in cfg["chains"]:
         raise ValueError("chains.default is required")
@@ -633,6 +814,10 @@ def validate_config(cfg: FullConfig) -> None:
             0.0,
             1.0,
         )
+        # HPF is always applied (default 50 Hz), so check the value that will run.
+        _validate_cutoff(
+            float(chain.get("hpf_hz", 50.0)), f"chains.{role}.hpf_hz", sample_rate
+        )
         if "eq_peaks" in chain:
             for i, peak in enumerate(chain["eq_peaks"]):
                 prefix = f"chains.{role}.eq_peaks[{i}]"
@@ -640,26 +825,17 @@ def validate_config(cfg: FullConfig) -> None:
                     raise ValueError(f"{prefix} must be a dictionary")
                 if "freq" not in peak:
                     raise ValueError(f"{prefix} missing 'freq'")
-                _validate_positive(float(peak["freq"]), f"{prefix}.freq")
+                _validate_cutoff(peak["freq"], f"{prefix}.freq", sample_rate)
                 if "gain_db" not in peak:
                     raise ValueError(f"{prefix} missing 'gain_db'")
-                float(peak["gain_db"])
+                _validate_finite(peak["gain_db"], f"{prefix}.gain_db")
                 _validate_positive(float(peak.get("q", 1.0)), f"{prefix}.q")
         if "compressor" in chain:
-            comp = chain["compressor"]
-            _validate_ratio(
-                float(comp.get("ratio", 1.0)), f"chains.{role}.compressor.ratio"
-            )
-            _validate_positive(
-                float(comp.get("attack_ms", 1.0)), f"chains.{role}.compressor.attack_ms"
-            )
-            _validate_positive(
-                float(comp.get("release_ms", 1.0)),
-                f"chains.{role}.compressor.release_ms",
-            )
+            _validate_compressor(chain["compressor"], f"chains.{role}.compressor")
         if "deesser" in chain:
             deesser = chain["deesser"]
-            if deesser.get("mode", "off") not in {"off", "builtin", "external"}:
+            mode = deesser.get("mode", "off")
+            if mode not in {"off", "builtin", "external"}:
                 raise ValueError(
                     f"chains.{role}.deesser.mode must be off|builtin|external"
                 )
@@ -669,14 +845,24 @@ def validate_config(cfg: FullConfig) -> None:
                 0.0,
                 1.0,
             )
-            _validate_positive(
-                float(deesser.get("frequency_hz", DEFAULT_DEESSER["frequency_hz"])),
-                f"chains.{role}.deesser.frequency_hz",
-            )
             _validate_ratio(
                 float(deesser.get("ratio", DEFAULT_DEESSER["ratio"])),
                 f"chains.{role}.deesser.ratio",
             )
+            if mode in {"builtin", "external"}:
+                _validate_cutoff(
+                    deesser.get("frequency_hz", DEFAULT_DEESSER["frequency_hz"]),
+                    f"chains.{role}.deesser.frequency_hz",
+                    sample_rate,
+                )
+                _validate_positive(
+                    float(deesser.get("attack_ms", DEFAULT_DEESSER["attack_ms"])),
+                    f"chains.{role}.deesser.attack_ms",
+                )
+                _validate_positive(
+                    float(deesser.get("release_ms", DEFAULT_DEESSER["release_ms"])),
+                    f"chains.{role}.deesser.release_ms",
+                )
 
     for role, bus in cfg.get("buses", {}).items():
         _validate_range(float(bus.get("pan", 0.0)), f"buses.{role}.pan", -1.0, 1.0)
@@ -691,7 +877,7 @@ def validate_config(cfg: FullConfig) -> None:
         )
         mono_below_hz = float(bus.get("mono_below_hz", 0.0))
         if mono_below_hz:
-            _validate_positive(mono_below_hz, f"buses.{role}.mono_below_hz")
+            _validate_cutoff(mono_below_hz, f"buses.{role}.mono_below_hz", sample_rate)
 
     sc = cfg.get("sidechain", {})
     if sc.get("enabled"):
@@ -701,8 +887,10 @@ def validate_config(cfg: FullConfig) -> None:
         if sc.get("mode", "broadband") not in {"broadband", "low_band"}:
             raise ValueError("sidechain.mode must be broadband|low_band")
         if sc.get("mode", "broadband") == "low_band":
-            _validate_positive(
-                float(sc.get("low_band_hz", 150.0)), "sidechain.low_band_hz"
+            _validate_cutoff(
+                float(sc.get("low_band_hz", 150.0)),
+                "sidechain.low_band_hz",
+                sample_rate,
             )
         if not sc.get("targets"):
             raise ValueError(
@@ -716,6 +904,14 @@ def validate_config(cfg: FullConfig) -> None:
     )
 
     master = cfg["master"]
+    _validate_cutoff(float(master.get("hpf_hz", 30.0)), "master.hpf_hz", sample_rate)
+    high_shelf = master.get("high_shelf")
+    if high_shelf:
+        if "freq_hz" not in high_shelf:
+            raise ValueError("master.high_shelf.freq_hz is required")
+        _validate_cutoff(high_shelf["freq_hz"], "master.high_shelf.freq_hz", sample_rate)
+        if "gain_db" in high_shelf:
+            _validate_finite(high_shelf["gain_db"], "master.high_shelf.gain_db")
     limiter = master.get("limiter", DEFAULT_LIMITER)
     _validate_range(
         float(limiter.get("ceiling_dbfs", DEFAULT_LIMITER["ceiling_dbfs"])),
@@ -728,14 +924,7 @@ def validate_config(cfg: FullConfig) -> None:
         "master.limiter.release_ms",
     )
     if "compressor" in master:
-        comp = master["compressor"]
-        _validate_ratio(float(comp.get("ratio", 1.0)), "master.compressor.ratio")
-        _validate_positive(
-            float(comp.get("attack_ms", 1.0)), "master.compressor.attack_ms"
-        )
-        _validate_positive(
-            float(comp.get("release_ms", 1.0)), "master.compressor.release_ms"
-        )
+        _validate_compressor(master["compressor"], "master.compressor")
 
     mb = master.get("multiband", {})
     if mb.get("enabled"):
@@ -749,6 +938,11 @@ def validate_config(cfg: FullConfig) -> None:
             raise ValueError("master.multiband.bands must be strictly ascending")
         if any(b <= 0 for b in bands):
             raise ValueError("master.multiband.bands must all be > 0")
+        nyquist = sample_rate / 2.0
+        if any(b >= nyquist for b in bands):
+            raise ValueError(
+                f"master.multiband.bands must be below Nyquist ({nyquist:.1f} Hz)"
+            )
         if len(ratios) != len(bands) + 1:
             raise ValueError("master.multiband.ratios must have length len(bands)+1")
         if any(r < 1.0 for r in ratios):
@@ -779,13 +973,17 @@ def validate_config(cfg: FullConfig) -> None:
     )
 
 
-def load_config(path: Optional[Path]) -> FullConfig:
+def load_config(
+    path: Optional[Path], *, sample_rate_override: Optional[int] = None
+) -> FullConfig:
     if path is None:
         raise SystemExit("--config is required (YAML)")
     if not HAVE_YAML:
         raise SystemExit("PyYAML not installed. Run: pip install -r requirements.txt")
     cfg = yaml.safe_load(path.read_text()) or {}
     normalized = normalize_config(cfg)
+    if sample_rate_override is not None:
+        normalized["sample_rate"] = sample_rate_override
     validate_config(normalized)
     return normalized
 
@@ -794,6 +992,27 @@ def load_config(path: Optional[Path]) -> FullConfig:
 _TOKEN_SPLIT = re.compile(
     r"[^a-zA-Z0-9]+|(?<=[a-z])(?=[A-Z])|(?<=[a-zA-Z])(?=\d)|(?<=\d)(?=[a-zA-Z])"
 )
+
+
+def _key_matches_tokens(key_lower: str, tokens: set) -> bool:
+    """Match a detection key to filename tokens, with simple plural tolerance.
+
+    "drum" matches "drums" and "keys" matches "key". Words that merely end in
+    s ("bass", "rhodes") are left alone — stripping that s would also match
+    "bas" and "rhode".
+    """
+    if key_lower in tokens:
+        return True
+    if f"{key_lower}s" in tokens:
+        return True
+    if (
+        len(key_lower) > 3
+        and key_lower.endswith("s")
+        and not key_lower.endswith(("ss", "es"))
+        and key_lower[:-1] in tokens
+    ):
+        return True
+    return False
 
 
 class Stem:
@@ -821,17 +1040,22 @@ class Stem:
         tokens = {t.lower() for t in _TOKEN_SPLIT.split(path.stem) if t}
         for role, keys in det.items():
             for key in keys:
-                key_lower = key.lower()
-                if key_lower in tokens:
-                    return role
-                # Tolerate simple English plural mismatches between key and token.
-                if key_lower + "s" in tokens:
-                    return role
-                if key_lower.endswith("s") and key_lower[:-1] in tokens:
+                if _key_matches_tokens(key.lower(), tokens):
                     return role
         return "default"
 
     def _analyze_input(self, alignment_cfg: AlignmentCfg) -> None:
+        if self.audio.size == 0 or self.audio.shape[1] == 0:
+            self.input_stats = {
+                "input_peak_dbfs": -120.0,
+                "input_rms_dbfs": -120.0,
+                "leading_silence_ms": 0.0,
+                "clipped": False,
+                "silent": True,
+                "sample_count": 0,
+            }
+            self.diagnostics.append(f"{self.path.name}: input is empty")
+            return
         threshold_dbfs = float(
             alignment_cfg.get("threshold_dbfs", DEFAULT_ALIGNMENT["threshold_dbfs"])
         )
@@ -898,13 +1122,16 @@ class Stem:
         return "builtin", None, None
 
     def process(self, chunk_samples: int) -> None:
-        effects = [HighpassFilter(float(self.cfg.get("hpf_hz", 50.0)))]
+        hpf_hz = float(self.cfg.get("hpf_hz", 50.0))
+        effects = []
+        if hpf_hz > 0.0:
+            effects.append(HighpassFilter(hpf_hz))
         for peak in self.cfg.get("eq_peaks", []):
             effects.append(
                 PeakFilter(
                     cutoff_frequency_hz=float(peak["freq"]),
                     gain_db=float(peak["gain_db"]),
-                    q=float(peak["q"]),
+                    q=float(peak.get("q", 1.0)),
                 )
             )
         self.audio = run_board(self.audio, effects, self.sr, chunk_samples)
@@ -921,15 +1148,14 @@ class Stem:
         elif deesser_mode == "builtin":
             self.audio = apply_builtin_deesser(self.audio, self.sr, deesser_cfg)
 
+        # Parallel blend crushes the pre-compressor audio and mixes that with
+        # the serial compressor output. blend=0 leaves the serial path alone.
+        dry = self.audio.copy()
         comp = self.cfg.get("compressor")
         if comp:
-            comp_effect = Compressor(
-                threshold_db=float(comp["threshold_db"]),
-                ratio=float(comp["ratio"]),
-                attack_ms=float(comp["attack_ms"]),
-                release_ms=float(comp["release_ms"]),
+            self.audio = run_board(
+                self.audio, [_create_compressor(comp)], self.sr, chunk_samples
             )
-            self.audio = run_board(self.audio, [comp_effect], self.sr, chunk_samples)
             makeup_db = float(comp.get("makeup_db", 0.0))
             if abs(makeup_db) > 1e-6:
                 self.audio = apply_gain_db(self.audio, makeup_db)
@@ -937,9 +1163,12 @@ class Stem:
         blend = float(self.cfg.get("parallel_comp_blend", 0.0))
         if blend > 0.0:
             parallel_comp = Compressor(
-                threshold_db=-30.0, ratio=10.0, attack_ms=0.5, release_ms=50.0
+                threshold_db=PARALLEL_COMP_THRESHOLD_DB,
+                ratio=PARALLEL_COMP_RATIO,
+                attack_ms=PARALLEL_COMP_ATTACK_MS,
+                release_ms=PARALLEL_COMP_RELEASE_MS,
             )
-            crushed = run_board(self.audio, [parallel_comp], self.sr, chunk_samples)
+            crushed = run_board(dry, [parallel_comp], self.sr, chunk_samples)
             self.audio = self.audio * (1.0 - blend) + crushed * blend
 
         width = float(self.cfg.get("stereo_width", 1.0))
@@ -1022,7 +1251,9 @@ class Mixer:
         analyze_only: bool = False,
     ):
         self.cfg = cfg
-        self.sr = sr_cli or int(cfg["sample_rate"])
+        self.sr = int(cfg["sample_rate"]) if sr_cli is None else sr_cli
+        if sr_cli is not None and sr_cli != cfg["sample_rate"]:
+            validate_config({**cfg, "sample_rate": sr_cli})
         self.chunk = int(chunk_samples)
         self.reference = reference
         self.analyze_only = analyze_only
@@ -1186,14 +1417,7 @@ class Mixer:
             )
         comp = master.get("compressor")
         if comp:
-            board.append(
-                Compressor(
-                    threshold_db=float(comp["threshold_db"]),
-                    ratio=float(comp["ratio"]),
-                    attack_ms=float(comp["attack_ms"]),
-                    release_ms=float(comp["release_ms"]),
-                )
-            )
+            board.append(_create_compressor(comp))
         self.mix = run_board(self.mix, board, self.sr, self.chunk)
         if comp:
             makeup_db = float(comp.get("makeup_db", 0.0))
@@ -1246,20 +1470,7 @@ class Mixer:
         attack_ms = float(multiband.get("attack_ms", 10.0))
         release_ms = float(multiband.get("release_ms", 120.0))
 
-        left, right = self.mix[0], self.mix[1]
-        band_signals: List[np.ndarray] = []
-        low_l = lr4_lowpass(left, bands[0], self.sr)
-        low_r = lr4_lowpass(right, bands[0], self.sr)
-        band_signals.append(np.vstack([low_l, low_r]))
-        for i in range(len(bands) - 1):
-            lo, hi = bands[i], bands[i + 1]
-            mid_l = lr4_lowpass(lr4_highpass(left, lo, self.sr), hi, self.sr)
-            mid_r = lr4_lowpass(lr4_highpass(right, lo, self.sr), hi, self.sr)
-            band_signals.append(np.vstack([mid_l, mid_r]))
-        high_l = lr4_highpass(left, bands[-1], self.sr)
-        high_r = lr4_highpass(right, bands[-1], self.sr)
-        band_signals.append(np.vstack([high_l, high_r]))
-
+        band_signals = split_into_bands(self.mix, bands, self.sr)
         out = np.zeros_like(self.mix)
         for band, ratio in zip(band_signals, ratios):
             compressor = Compressor(
@@ -1268,7 +1479,13 @@ class Mixer:
                 attack_ms=attack_ms,
                 release_ms=release_ms,
             )
-            out += run_board(band, [compressor], self.sr, self.chunk)
+            processed = run_board(
+                np.asarray(band, dtype=self.mix.dtype),
+                [compressor],
+                self.sr,
+                self.chunk,
+            )
+            out += processed
         self.mix = out
 
     def _apply_loudness_and_reference(self) -> None:
@@ -1280,19 +1497,28 @@ class Mixer:
         if self.reference is not None:
             reference_audio = self._get_reference_audio()
             assert reference_audio is not None
-            ref_lufs = pyln.Meter(self.sr).integrated_loudness(
-                reference_audio.T.astype(np.float32)
-            )
-            self.report["reference_lufs"] = ref_lufs
-            target_lufs = ref_lufs
+            ref_lufs = integrated_lufs(reference_audio, self.sr)
+            if ref_lufs is None:
+                self.report["diagnostics"].append(
+                    "Reference is too short or silent to measure LUFS; using target_lufs from config"
+                )
+            else:
+                self.report["reference_lufs"] = ref_lufs
+                target_lufs = ref_lufs
 
         pre_lufs = float("nan")
         post_lufs = float("nan")
-        meter = pyln.Meter(self.sr)
-        pre_lufs = meter.integrated_loudness(self.mix.T.astype(np.float32))
-        if math.isfinite(pre_lufs) and math.isfinite(target_lufs):
+        too_short = self.mix.shape[1] < LUFS_BLOCK_SECONDS * float(self.sr)
+        measured = None if too_short else integrated_lufs(self.mix, self.sr)
+        if measured is not None and math.isfinite(target_lufs):
+            pre_lufs = measured
             self.mix = apply_gain_db(self.mix, target_lufs - pre_lufs)
-            post_lufs = meter.integrated_loudness(self.mix.T.astype(np.float32))
+            post_measured = integrated_lufs(self.mix, self.sr)
+            post_lufs = float("nan") if post_measured is None else post_measured
+        elif too_short:
+            self.report["diagnostics"].append(
+                "Mix is shorter than 400 ms; skipping LUFS normalization"
+            )
         else:
             self.report["diagnostics"].append(
                 "Mix is silent or target LUFS is non-finite; skipping LUFS normalization"
@@ -1317,13 +1543,27 @@ class Mixer:
         }
         if not HAVE_LOUDNORM:
             raise RuntimeError("pyloudnorm is required for LUFS reporting")
-        meter = pyln.Meter(self.sr)
-        self.report["master_lufs"]["post"] = meter.integrated_loudness(
-            self.mix.T.astype(np.float32)
-        )
+        post = integrated_lufs(self.mix, self.sr)
+        self.report["master_lufs"]["post"] = float("nan") if post is None else post
 
     def master_chain(self) -> None:
         assert self.mix is not None
+        if self.mix.shape[1] == 0:
+            target = float(self.cfg["master"].get("target_lufs", -14.0))
+            limiter_cfg = {**DEFAULT_LIMITER, **self.cfg["master"].get("limiter", {})}
+            self.report["diagnostics"].append("Mix is empty; skipping master processing")
+            self.report["master_lufs"] = {
+                "target": target,
+                "pre": float("nan"),
+                "post_prelimit": float("nan"),
+                "post": float("nan"),
+            }
+            self.report["master_limiter"] = {
+                "ceiling_dbfs": float(limiter_cfg["ceiling_dbfs"]),
+                "release_ms": float(limiter_cfg["release_ms"]),
+                "post_peak_dbfs": float("nan"),
+            }
+            return
         self._apply_master_tone()
         self._apply_reference_tonal_balance()
         self._apply_master_multiband()
@@ -1455,6 +1695,15 @@ def exclude_reference_stem(
     return [path for path in files if not paths_identify_same_file(path, reference)]
 
 
+def check_output_path(out_path: Path, inputs: Iterable[Path]) -> None:
+    resolved_output = out_path.resolve()
+    output_exists = out_path.exists()
+    for source in inputs:
+        if source.resolve() == resolved_output or (
+            output_exists and source.exists() and out_path.samefile(source)
+        ):
+            raise SystemExit(f"--out would overwrite an input audio file: {source}")
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -1516,12 +1765,18 @@ def main() -> None:
         raise SystemExit(1)
     if out_path is None and not args.analyze_only:
         raise SystemExit("--out is required unless --analyze-only is used")
+    if out_path is not None and not args.analyze_only:
+        inputs = files if reference is None else [*files, reference]
+        check_output_path(out_path, inputs)
 
-    cfg = load_config(cfg_path)
+    try:
+        cfg = load_config(cfg_path, sample_rate_override=args.sr)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid config: {exc}") from exc
     mixer = Mixer(
         files=files,
         cfg=cfg,
-        sr_cli=args.sr,
+        sr_cli=None,
         chunk_samples=args.chunk_samples,
         reference=reference,
         analyze_only=args.analyze_only,

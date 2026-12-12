@@ -769,6 +769,328 @@ class RoleDetectionTests(unittest.TestCase):
         self.assertEqual(self._detect("foo_bar.wav"), "default")
         self.assertEqual(self._detect("submix.wav"), "default")
 
+    def test_words_ending_in_s_are_not_stripped(self):
+        # "bass" and "rhodes" end in s but are not plurals.
+        self.assertEqual(self._detect("bas.wav"), "default")
+        self.assertEqual(self._detect("rhode.wav"), "default")
+        self.assertEqual(self._detect("bass.wav"), "bass")
+        self.assertEqual(self._detect("rhodes.wav"), "keys")
+
+
+class ProcessingFixTests(unittest.TestCase):
+    def test_run_board_chunking_matches_single_process(self):
+        sr = 48000
+        n = sr
+        t = np.arange(n) / sr
+        tone = (0.5 * np.sin(2 * math.pi * 220 * t)).astype(np.float32)
+        audio = np.vstack([tone, tone * 0.8])
+        plugins = lambda: [
+            mixer.HighpassFilter(80.0),
+            mixer.Compressor(
+                threshold_db=-20.0, ratio=4.0, attack_ms=5.0, release_ms=200.0
+            ),
+        ]
+        chunked = mixer.run_board(audio, plugins(), sr, chunk_samples=128)
+        one_shot = mixer.Pedalboard(plugins()).process(
+            np.ascontiguousarray(audio.T), sr
+        )
+        self.assertEqual(chunked.shape, audio.shape)
+        self.assertLess(float(np.max(np.abs(chunked - one_shot.T))), 1e-5)
+
+    def test_run_board_preserves_buffered_effect_tail(self):
+        from pedalboard import PitchShift
+
+        sr = 48000
+        t = np.arange(sr) / sr
+        frequencies = np.array([[440], [880]])
+        audio = (0.1 * np.sin(2 * np.pi * frequencies * t)).astype(np.float32)
+        expected = mixer.Pedalboard([PitchShift(semitones=4.0)]).process(audio, sr)
+        rendered = mixer.run_board(audio, [PitchShift(semitones=4.0)], sr, 1000)
+
+        self.assertEqual(rendered.shape, audio.shape)
+        self.assertGreater(float(np.linalg.norm(rendered[:, -500:])), 0.1)
+        np.testing.assert_allclose(rendered, expected, atol=1e-5)
+
+    def test_multiband_bands_sum_to_input(self):
+        sr = 48000
+        rng = np.random.default_rng(0)
+        y = rng.standard_normal((2, sr)).astype(np.float32) * 0.1
+        bands = mixer.split_into_bands(y, [100.0, 500.0, 2000.0, 8000.0], sr)
+        recon = np.sum(np.stack(bands), axis=0)
+        self.assertEqual(len(bands), 5)
+        self.assertLess(float(np.max(np.abs(recon - y))), 1e-4)
+
+    def test_parallel_blend_uses_pre_compressor_audio(self):
+        sr = 48000
+        n = sr
+        t = np.arange(n) / sr
+        # Loud burst then a quiet tail, so the serial compressor and the
+        # crushed copy land in different places.
+        env = np.where(t < 0.4, 0.8, 0.05).astype(np.float32)
+        tone = (env * np.sin(2 * math.pi * 220 * t)).astype(np.float32)
+        audio = np.vstack([tone, tone])
+        cfg = {
+            "hpf_hz": 20.0,
+            "stereo_width": 1.0,
+            "eq_peaks": [],
+            "compressor": {
+                "threshold_db": -40.0,
+                "ratio": 20.0,
+                "attack_ms": 1.0,
+                "release_ms": 50.0,
+                "makeup_db": 0.0,
+            },
+            "parallel_comp_blend": 1.0,
+            "deesser": {"mode": "off"},
+        }
+        stem = mixer.Stem.__new__(mixer.Stem)
+        stem.path = Path("drums.wav")
+        stem.sr = sr
+        stem.role = "drums"
+        stem.cfg = cfg
+        stem.audio = audio.copy()
+        stem.stats = {}
+        stem.diagnostics = []
+        stem.process(chunk_samples=4096)
+
+        filtered = mixer.run_board(
+            audio, [mixer.HighpassFilter(20.0)], sr, chunk_samples=4096
+        )
+        crushed = mixer.run_board(
+            filtered,
+            [
+                mixer.Compressor(
+                    threshold_db=mixer.PARALLEL_COMP_THRESHOLD_DB,
+                    ratio=mixer.PARALLEL_COMP_RATIO,
+                    attack_ms=mixer.PARALLEL_COMP_ATTACK_MS,
+                    release_ms=mixer.PARALLEL_COMP_RELEASE_MS,
+                )
+            ],
+            sr,
+            chunk_samples=4096,
+        )
+        serial = mixer.run_board(
+            filtered,
+            [
+                mixer.Compressor(
+                    threshold_db=-40.0, ratio=20.0, attack_ms=1.0, release_ms=50.0
+                )
+            ],
+            sr,
+            chunk_samples=4096,
+        )
+        crushed_after_serial = mixer.run_board(
+            serial,
+            [
+                mixer.Compressor(
+                    threshold_db=mixer.PARALLEL_COMP_THRESHOLD_DB,
+                    ratio=mixer.PARALLEL_COMP_RATIO,
+                    attack_ms=mixer.PARALLEL_COMP_ATTACK_MS,
+                    release_ms=mixer.PARALLEL_COMP_RELEASE_MS,
+                )
+            ],
+            sr,
+            chunk_samples=4096,
+        )
+        self.assertLess(float(np.max(np.abs(stem.audio - crushed))), 1e-4)
+        self.assertGreater(
+            float(np.max(np.abs(crushed - crushed_after_serial))), 1e-3
+        )
+
+    def test_loudness_skips_short_mix(self):
+        cfg = base_config()
+        instance = mixer.Mixer(
+            files=[], cfg=cfg, sr_cli=48000, chunk_samples=4096, reference=None
+        )
+        instance.mix = np.zeros((2, 1000), dtype=np.float32)
+        instance._apply_loudness_and_reference()
+        instance._apply_final_limiter()
+        self.assertFalse(np.isnan(instance.mix).any())
+        self.assertTrue(
+            any("shorter than 400 ms" in diag for diag in instance.report["diagnostics"])
+        )
+        self.assertTrue(math.isnan(instance.report["master_lufs"]["pre"]))
+
+    def test_empty_audio_levels_are_finite(self):
+        empty = np.zeros((2, 0), dtype=np.float32)
+        self.assertTrue(math.isfinite(mixer.calc_peak_dbfs(empty)))
+        self.assertTrue(math.isfinite(mixer.calc_rms_dbfs(empty)))
+        self.assertEqual(mixer.envelope_follower(empty[0], 48000, 1.0, 10.0).size, 0)
+
+    def test_spectral_tilt_gives_each_octave_one_vote(self):
+        sr = 48000
+        n = sr * 4
+        rng = np.random.default_rng(0)
+        white = rng.standard_normal(n).astype(np.float64)
+        spec = np.fft.rfft(white)
+        freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+        octaves = np.log2(np.maximum(freqs, 20.0) / 1000.0)
+
+        def shaped(db_per_octave: float) -> np.ndarray:
+            gain = np.power(10.0, (db_per_octave * octaves) / 20.0)
+            gain[0] = 0.0
+            y = np.fft.irfft(spec * gain, n=n).astype(np.float32)
+            peak = float(np.max(np.abs(y))) + 1e-9
+            y = (0.2 * y / peak).astype(np.float32)
+            return np.vstack([y, y])
+
+        white_tilt = mixer.compute_spectral_tilt(shaped(0.0), sr)
+        dark_tilt = mixer.compute_spectral_tilt(shaped(-4.0), sr)
+        bright_tilt = mixer.compute_spectral_tilt(shaped(4.0), sr)
+        self.assertLess(abs(white_tilt), 1.5)
+        self.assertLess(dark_tilt, -2.0)
+        self.assertGreater(bright_tilt, 2.0)
+
+    def test_validate_config_rejects_nyquist_and_missing_threshold(self):
+        cfg = base_config()
+        cfg["chains"]["default"]["eq_peaks"] = [
+            {"freq": 30000.0, "gain_db": 1.0, "q": 1.0}
+        ]
+        with self.assertRaises(ValueError):
+            mixer.validate_config(cfg)
+
+        cfg = base_config()
+        cfg["chains"]["default"]["compressor"] = {"ratio": 2.0, "attack_ms": 10.0, "release_ms": 80.0}
+        with self.assertRaises(ValueError):
+            mixer.validate_config(cfg)
+
+        cfg = base_config()
+        cfg["master"]["hpf_hz"] = 40000.0
+        with self.assertRaises(ValueError):
+            mixer.validate_config(cfg)
+
+    def test_yaml_unquoted_off_is_coerced(self):
+        cfg = base_config()
+        cfg["chains"]["vocals"]["deesser"]["mode"] = False
+        cfg["master"]["reference_match"]["tonal_balance_mode"] = False
+        normalized = mixer.normalize_config(cfg)
+        self.assertEqual(normalized["chains"]["vocals"]["deesser"]["mode"], "off")
+        self.assertEqual(
+            normalized["master"]["reference_match"]["tonal_balance_mode"], "off"
+        )
+        mixer.validate_config(normalized)
+
+    def test_shipped_configs_validate(self):
+        root = Path(__file__).resolve().parents[1]
+        for name in (
+            "config.yaml",
+            "config_with_deesser.yaml",
+            "config_cleaner_headroom.yaml",
+            "config_debug_no_deesser.yaml",
+        ):
+            mixer.load_config(root / name)
+
+    def test_list_stem_files_is_case_insensitive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "Vocal.WAV").write_bytes(b"")
+            (folder / "notes.txt").write_bytes(b"")
+            (folder / "room.FLAC").write_bytes(b"")
+            found = [path.name for path in mixer.list_stem_files(folder)]
+            self.assertCountEqual(found, ["Vocal.WAV", "room.FLAC"])
+            with self.assertRaises(SystemExit):
+                mixer.list_stem_files(folder / "missing")
+
+
+class CliRegressionTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.stems = self.root / "stems"
+        self.stems.mkdir()
+        self.output = self.root / "mix.wav"
+        self.config = Path(__file__).resolve().parents[1] / "config.yaml"
+
+    def write_tone(self, path, frames=24000):
+        samples = 0.1 * np.sin(2 * np.pi * 440 * np.arange(frames) / 48000)
+        sf.write(path, samples, 48000)
+
+    def run_mixer(self, *extra, output=None):
+        args = [
+            "stem_mixer_oop.py",
+            "--in", str(self.stems),
+            "--config", str(self.config),
+            "--out", str(output if output is not None else self.output),
+            *extra,
+        ]
+        with mock.patch("sys.argv", args), mock.patch("builtins.print"):
+            mixer.main()
+
+    def test_output_cannot_overwrite_stem_or_reference(self):
+        stem = self.stems / "vocal.wav"
+        reference = self.root / "reference.wav"
+        for source in (stem, reference):
+            self.write_tone(source)
+        for source in (stem, reference):
+            with self.subTest(source=source.name):
+                original = source.read_bytes()
+                alias = self.stems / ".." / source.relative_to(self.root)
+                with self.assertRaisesRegex(SystemExit, "would overwrite an input"):
+                    self.run_mixer("--reference", str(reference), output=alias)
+                self.assertEqual(source.read_bytes(), original)
+
+    def test_sample_rate_override_is_used_for_validation_and_rendering(self):
+        self.write_tone(self.stems / "vocal.wav")
+        with self.assertRaisesRegex(SystemExit, r"deesser\.frequency_hz.*6000\.0 Hz"):
+            self.run_mixer("--sr", "12000")
+        self.assertFalse(self.output.exists())
+
+        self.run_mixer("--sr", "24000")
+        self.assertEqual(sf.info(self.output).samplerate, 24000)
+
+    def test_empty_vocal_does_not_prevent_rendering_other_stems(self):
+        self.write_tone(self.stems / "vocal.wav", frames=0)
+        self.write_tone(self.stems / "guitar.wav")
+
+        self.run_mixer("--sr", "24000")
+
+        output, _ = sf.read(self.output)
+        self.assertEqual(output.shape, (12000, 2))
+        self.assertGreater(float(np.max(np.abs(output))), 0.0)
+        report = self.root / "mix_report.txt"
+        self.assertIn("vocal.wav: input is empty", report.read_text(encoding="utf-8"))
+
+    def test_short_vocal_renders_through_builtin_crossover(self):
+        stem = self.stems / "vocal.wav"
+        for frames in (1, 2, 15):
+            with self.subTest(frames=frames):
+                sf.write(stem, np.linspace(0.1, 0.2, frames), 48000)
+                self.run_mixer("--chunk_samples", "2")
+                output, _ = sf.read(self.output)
+                self.assertEqual(output.shape, (frames, 2))
+                self.assertTrue(np.isfinite(output).all())
+                self.assertGreater(float(np.max(np.abs(output))), 0.0)
+                np.testing.assert_array_equal(output[:, 0], output[:, 1])
+
+    def test_sparse_effect_settings_match_explicit_defaults(self):
+        self.write_tone(self.stems / "vocal.wav")
+        self.config = self.root / "custom.yaml"
+        chain = {
+            "eq_peaks": [{"freq": 200, "gain_db": -1}],
+            "compressor": {"threshold_db": -20},
+        }
+        master = {"compressor": {"threshold_db": -14}}
+        config = {"sample_rate": 48000, "chains": {"default": chain}, "master": master}
+        self.config.write_text(mixer.yaml.safe_dump(config), encoding="utf-8")
+        self.run_mixer()
+        sparse, _ = sf.read(self.output)
+
+        chain["eq_peaks"][0]["q"] = 1.0
+        for settings in (chain, master):
+            settings["compressor"].update(ratio=1.0, attack_ms=1.0, release_ms=1.0)
+        self.config.write_text(mixer.yaml.safe_dump(config), encoding="utf-8")
+        self.run_mixer()
+        np.testing.assert_array_equal(sparse, sf.read(self.output)[0])
+
+    def test_output_cannot_overwrite_reference_inside_input_directory(self):
+        reference = self.stems / "reference.wav"
+        self.write_tone(self.stems / "vocal.wav")
+        self.write_tone(reference)
+        original = reference.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "would overwrite an input"):
+            self.run_mixer("--reference", str(reference), output=reference)
+        self.assertEqual(reference.read_bytes(), original)
 
 
 class ReferenceExclusionTests(unittest.TestCase):
@@ -911,6 +1233,7 @@ class ReferenceExclusionTests(unittest.TestCase):
                     self.run_mixer("--reference", str(reference), *extra)
                 self.assertFalse(self.output.exists())
                 self.assertFalse((self.root / "mix_report.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
